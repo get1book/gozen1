@@ -1,0 +1,30 @@
+# Binaries
+gozen
+*.exe
+
+# Downloaded files (test artifacts)
+*.tar.gz
+*.zip
+*.tar.bz2
+*.tar.xz
+*.iso
+*.dmg
+*.pkg
+*.deb
+*.rpm
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Build artifacts
+/dist/
+/build/
+*.log
