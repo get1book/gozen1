@@ -2,6 +2,7 @@
 package netutil
 
 import (
+	"context"
 	"fmt"
 	"net"
 	"net/http"
@@ -44,10 +45,6 @@ func CreateHTTPClient(concurrency int, useHTTP3 bool) *http.Client {
 		ReadBufferSize:        64 * 1024,        // 读缓冲区64KB
 	}
 
-	if useHTTP3 {
-		fmt.Println("注意: HTTP/3需要额外的依赖，请运行: go get github.com/quic-go/quic-go/http3")
-	}
-
 	return &http.Client{
 		Transport: transport,
 		Timeout:   10 * time.Minute,
@@ -55,11 +52,17 @@ func CreateHTTPClient(concurrency int, useHTTP3 bool) *http.Client {
 }
 
 // SelectBestURL 测试多个URL，返回响应最快的一个及其索引
+// 使用竞争模式：首个成功的URL如果响应足够快（<500ms）直接返回
+// 整体超时5秒，避免等待慢速连接
 func SelectBestURL(urls []string, client *http.Client) (string, int) {
 	type result struct {
 		idx      int
 		duration time.Duration
 	}
+
+	// 创建带超时的context
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
 
 	results := make(chan result, len(urls))
 	var wg sync.WaitGroup
@@ -72,12 +75,17 @@ func SelectBestURL(urls []string, client *http.Client) (string, int) {
 		go func(idx int, urlStr string) {
 			defer wg.Done()
 			start := time.Now()
-			resp, err := client.Head(urlStr)
+
+			// 创建带context的请求
+			req, err := http.NewRequestWithContext(ctx, "HEAD", urlStr, nil)
+			if err != nil {
+				return
+			}
+
+			resp, err := client.Do(req)
 			if err == nil && resp.StatusCode == http.StatusOK {
 				resp.Body.Close()
 				results <- result{idx: idx, duration: time.Since(start)}
-			} else {
-				results <- result{idx: idx, duration: time.Hour}
 			}
 		}(i, u)
 	}
@@ -88,11 +96,26 @@ func SelectBestURL(urls []string, client *http.Client) (string, int) {
 		close(results)
 	}()
 
-	// 选择最快的
+	// 选择最快的，但如果首个结果足够快（<500ms）直接返回
 	bestIdx := 0
 	bestDuration := time.Hour
+	found := false
+
 	for r := range results {
-		if r.duration < bestDuration {
+		if !found {
+			found = true
+			bestIdx = r.idx
+			bestDuration = r.duration
+			// 如果首个结果很快，直接返回不用等其他的
+			if r.duration < 500*time.Millisecond {
+				go func() {
+					// 消费剩余结果避免goroutine泄漏
+					for range results {
+					}
+				}()
+				return urls[r.idx], r.idx
+			}
+		} else if r.duration < bestDuration {
 			bestDuration = r.duration
 			bestIdx = r.idx
 		}
