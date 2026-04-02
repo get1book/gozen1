@@ -1,0 +1,30 @@
+# gozen 配置文件示例
+
+# 并发线程数（每个文件）
+concurrency: 0
+
+# 使用 HTTP/3 (QUIC) 协议
+use_http3: false
+
+# 文件校验和 (MD5 或 SHA256)
+checksum: ""
+
+# 备用镜像 URL 列表
+mirrors:
+#  - "https://mirror1.example.com/file.zip"
+#  - "https://mirror2.example.com/file.zip"
+
+# 输出目录
+output_dir: "."
+
+# 用户代理字符串
+user_agent: "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36"
+
+# 连接超时时间（秒）
+connect_timeout: 30
+
+# 重试次数
+retry_attempts: 3
+
+# 下载缓冲区大小（字节），默认 1MB (1048576)
+buffer_size: 1048576

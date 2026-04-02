@@ -5,11 +5,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
-	"path/filepath"
 	"sort"
-	"strings"
 	"sync"
-	"time"
 )
 
 // ProgressInfo 保存下载进度信息
@@ -30,56 +27,6 @@ type ChunkProgress struct {
 // GetProgressFilePath 获取进度文件路径
 func GetProgressFilePath(filename string) string {
 	return filename + ".progress"
-}
-
-// FindExistingProgressFile 查找是否存在原文件名或带数字后缀的进度文件
-// 返回找到的文件名（不含.progress后缀）和找到的进度文件路径
-// 例如：传入 "file.tar.gz"，可能返回 "file(1).tar.gz", "file(1).tar.gz.progress"
-func FindExistingProgressFile(baseFilename string) (string, string, bool) {
-	// 先检查原文件名
-	progressPath := GetProgressFilePath(baseFilename)
-	if _, err := os.Stat(progressPath); err == nil {
-		return baseFilename, progressPath, true
-	}
-
-	// 检查带数字后缀的进度文件
-	for i := 1; i < 1000; i++ {
-		name := numberedFilename(baseFilename, i)
-		progressPath := GetProgressFilePath(name)
-		if _, err := os.Stat(progressPath); err == nil {
-			return name, progressPath, true
-		}
-	}
-
-	return "", "", false
-}
-
-// numberedFilename 生成带数字后缀的文件名，如 file(1).tar.gz
-func numberedFilename(filename string, n int) string {
-	ext := filepath.Ext(filename)
-	name := strings.TrimSuffix(filename, ext)
-	return fmt.Sprintf("%s(%d)%s", name, n, ext)
-}
-
-// GetUniqueFilename 检测文件名是否已存在，如果存在则自动添加数字后缀
-// 例如: file.tar.gz -> file(1).tar.gz -> file(2).tar.gz
-func GetUniqueFilename(filename string) string {
-	if _, err := os.Stat(filename); os.IsNotExist(err) {
-		return filename // 文件不存在，直接使用
-	}
-
-	// 尝试添加数字后缀
-	for i := 1; i < 1000; i++ {
-		newName := numberedFilename(filename, i)
-		if _, err := os.Stat(newName); os.IsNotExist(err) {
-			return newName
-		}
-	}
-
-	// 如果超过1000个重名，使用时间戳
-	ext := filepath.Ext(filename)
-	name := strings.TrimSuffix(filename, ext)
-	return fmt.Sprintf("%s_%d%s", name, time.Now().Unix(), ext)
 }
 
 // SaveProgress 保存下载进度到文件
@@ -130,7 +77,8 @@ func (p *ProgressInfo) MergeChunks() [][2]int64 {
 	p.mu.RLock()
 	defer p.mu.RUnlock()
 
-	if len(p.Chunks) == 0 {
+	n := len(p.Chunks)
+	if n == 0 {
 		return nil
 	}
 
@@ -139,20 +87,17 @@ func (p *ProgressInfo) MergeChunks() [][2]int64 {
 		return p.Chunks[i].Start < p.Chunks[j].Start
 	})
 
-	var pending [][2]int64
+	// 预分配：最坏情况下所有块都需要下载
+	pending := make([][2]int64, 0, n)
 
-	for _, chunk := range p.Chunks {
+	for i := 0; i < n; i++ {
+		chunk := &p.Chunks[i]
 		// 该分块未下载的起始位置
 		downloadStart := chunk.Start + chunk.Written
 
 		// 处理分块内未下载的部分
 		if downloadStart <= chunk.End {
 			pending = append(pending, [2]int64{downloadStart, chunk.End})
-			// fmt.Printf("[DEBUG MergeChunks] chunk [%d-%d] Written=%d -> pending [%d-%d]\n",
-			// 	chunk.Start, chunk.End, chunk.Written, downloadStart, chunk.End)
-		} else {
-			// fmt.Printf("[DEBUG MergeChunks] chunk [%d-%d] Written=%d -> complete\n",
-			// 	chunk.Start, chunk.End, chunk.Written)
 		}
 	}
 
@@ -165,8 +110,9 @@ func (p *ProgressInfo) CalculateDownloadedBytes() int64 {
 	defer p.mu.RUnlock()
 
 	var downloaded int64
-	for _, chunk := range p.Chunks {
-		downloaded += chunk.Written
+	chunks := p.Chunks
+	for i := 0; i < len(chunks); i++ {
+		downloaded += chunks[i].Written
 	}
 	return downloaded
 }
@@ -184,17 +130,19 @@ func (p *ProgressInfo) GetChunkRange(start, end int64) (int64, int64) {
 	return start, end
 }
 
-// FindChunkByPos 查找包含指定位置的原分片，返回拷贝值
-func (p *ProgressInfo) FindChunkByPos(pos int64) (ChunkProgress, bool) {
+// FindChunkByPos 查找包含指定位置的原分片
+// 使用指针避免拷贝，返回 bool 指示是否找到
+func (p *ProgressInfo) FindChunkByPos(pos int64) (*ChunkProgress, bool) {
 	p.mu.RLock()
 	defer p.mu.RUnlock()
 
-	for i := range p.Chunks {
-		if pos >= p.Chunks[i].Start && pos <= p.Chunks[i].End {
-			return p.Chunks[i], true
+	chunks := p.Chunks
+	for i := 0; i < len(chunks); i++ {
+		if pos >= chunks[i].Start && pos <= chunks[i].End {
+			return &chunks[i], true
 		}
 	}
-	return ChunkProgress{}, false
+	return nil, false
 }
 
 // InitChunks 初始化分块信息

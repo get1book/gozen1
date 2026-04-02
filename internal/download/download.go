@@ -7,6 +7,8 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -15,7 +17,25 @@ import (
 // DownloadedBytes 全局原子计数器，用于跟踪已下载的字节数
 var DownloadedBytes int64
 
-// progressWriter 包装文件写入并更新进度
+// bufferPool 复用下载缓冲区
+var bufferPool = sync.Pool{
+	New: func() interface{} {
+		return make([]byte, 1024*1024) // 默认 1MB
+	},
+}
+
+func getBuffer(size int) []byte {
+	buf := bufferPool.Get().([]byte)
+	if len(buf) < size {
+		return make([]byte, size)
+	}
+	return buf[:size]
+}
+
+func putBuffer(buf []byte) {
+	bufferPool.Put(buf)
+}
+
 type progressWriter struct {
 	file            *os.File
 	start           int64
@@ -39,6 +59,27 @@ func getWriter() *progressWriter {
 
 func putWriter(w *progressWriter) {
 	writerPool.Put(w)
+}
+
+// bufReaderPool 复用 bufio.Reader
+var bufReaderPool = sync.Pool{
+	New: func() interface{} {
+		return bufio.NewReaderSize(nil, 1024*1024) // 默认 1MB 缓冲区
+	},
+}
+
+func getBufReader(r io.Reader, size int) *bufio.Reader {
+	reader := bufReaderPool.Get().(*bufio.Reader)
+	if reader.Size() < size {
+		// 如果池中的 reader 缓冲区太小，创建新的
+		return bufio.NewReaderSize(r, size)
+	}
+	reader.Reset(r)
+	return reader
+}
+
+func putBufReader(r *bufio.Reader) {
+	bufReaderPool.Put(r)
 }
 
 func (pw *progressWriter) Reset(file *os.File, start int64, alreadyWritten int64) {
@@ -140,24 +181,26 @@ func ShowProgress(total int64, stopCh chan struct{}, done chan struct{}) {
 
 // GetProgressBar 生成一个简单的文本进度条
 func GetProgressBar(percent float64) string {
-	width := 20
+	const width = 20
 	filled := int(percent / 100 * float64(width))
-	bar := ""
+	var b strings.Builder
+	b.Grow(width * 3) // 预分配容量（UTF-8字符可能占多字节）
 	for i := 0; i < filled; i++ {
-		bar += "█"
+		b.WriteString("█")
 	}
 	for i := filled; i < width; i++ {
-		bar += "░"
+		b.WriteString("░")
 	}
-	return bar
+	return b.String()
 }
 
 // DownloadChunkWithCallback 下载文件的一个分块，支持断点续传和进度报告
 // start, end: 分片目标范围
 // written: 已写入字节数（断点续传偏移）
+// bufferSize: 缓冲区大小（字节）
 // onProgress: 定期报告已写入字节数（相对于start的偏移）
 // onComplete: 完成回调
-func DownloadChunkWithCallback(client *http.Client, url string, file *os.File, start, end, written int64, onProgress func(written int64), onComplete func()) error {
+func DownloadChunkWithCallback(client *http.Client, url string, file *os.File, start, end, written int64, bufferSize int, onProgress func(written int64), onComplete func()) error {
 	maxRetries := 3
 	var lastErr error
 
@@ -172,12 +215,11 @@ func DownloadChunkWithCallback(client *http.Client, url string, file *os.File, s
 		}
 
 		if attempt > 0 {
-			backoffDuration := time.Duration(1<<uint(attempt-1)) * time.Second
-			fmt.Printf("分块 %d-%d 重试 %d/%d（从 %d 继续），等待 %v...\n", start, end, attempt, maxRetries-1, actualStart, backoffDuration)
-			time.Sleep(backoffDuration)
+			fmt.Printf("分块 %d-%d 重试 %d/%d（从 %d 继续），等待 %ds...\n", start, end, attempt, maxRetries-1, actualStart, 1<<(attempt-1))
+			time.Sleep(time.Duration(1<<(attempt-1)) * time.Second)
 		}
 
-		accumulated, err := tryDownloadChunkWithProgress(client, url, file, start, end, written, onProgress)
+		accumulated, err := tryDownloadChunkWithProgress(client, url, file, start, end, written, bufferSize, onProgress)
 		if err != nil {
 			lastErr = err
 			// 更新 written 为实际已写入的字节数，以便下次重试从正确位置继续
@@ -195,14 +237,15 @@ func DownloadChunkWithCallback(client *http.Client, url string, file *os.File, s
 
 // tryDownloadChunkWithProgress 尝试下载，支持进度报告
 // 返回本次会话写入的字节数和错误
-func tryDownloadChunkWithProgress(client *http.Client, url string, file *os.File, start, end, written int64, onProgress func(written int64)) (int64, error) {
+func tryDownloadChunkWithProgress(client *http.Client, url string, file *os.File, start, end, written int64, bufferSize int, onProgress func(written int64)) (int64, error) {
 	req, err := http.NewRequest("GET", url, nil)
 	if err != nil {
 		return 0, fmt.Errorf("创建请求失败: %w", err)
 	}
 
 	actualStart := start + written
-	req.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", actualStart, end))
+	// 预定义的header值避免重复分配，使用strconv直接格式化Range header，避免fmt.Sprintf开销
+	req.Header.Set("Range", "bytes="+strconv.FormatInt(actualStart, 10)+"-"+strconv.FormatInt(end, 10))
 	req.Header.Set("User-Agent", "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36")
 	req.Header.Set("Accept", "application/octet-stream,*/*")
 	req.Header.Set("Accept-Language", "zh-CN,zh;q=0.9,en;q=0.8")
@@ -228,6 +271,9 @@ func tryDownloadChunkWithProgress(client *http.Client, url string, file *os.File
 		// 全新下载允许 200 OK
 	}
 
+	if bufferSize <= 0 {
+		bufferSize = 1024 * 1024 // 默认 1MB
+	}
 	writer := getWriter()
 	writer.Reset(file, start, written)
 	// 设置进度报告回调
@@ -237,10 +283,13 @@ func tryDownloadChunkWithProgress(client *http.Client, url string, file *os.File
 		// 而不是相对于新分块起始的累计值（alreadyWritten + accumulated）
 		writer.lastReported = 0
 	}
-	// 增大缓冲区到 1MB 以优化大文件下载性能
-	bufReader := bufio.NewReaderSize(resp.Body, 1024*1024)
-	// 使用大缓冲区进行拷贝，减少系统调用
-	copyBuf := make([]byte, 1024*1024)
+	// 使用配置的缓冲区大小优化大文件下载性能，临时禁用pool测试
+	// bufReader := bufio.NewReaderSize(resp.Body, bufferSize)
+	bufReader := getBufReader(resp.Body, bufferSize)
+	defer putBufReader(bufReader)
+	// 从pool获取缓冲区进行拷贝，减少GC压力
+	copyBuf := getBuffer(bufferSize)
+	defer putBuffer(copyBuf)
 	expectedLength := end - actualStart + 1
 	_, err = io.CopyBuffer(writer, bufReader, copyBuf)
 	// 检查实际写入字节数是否足够，不足则返回错误触发重试
