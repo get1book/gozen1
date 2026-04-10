@@ -92,7 +92,12 @@ func CreateHTTPClient(concurrency int, useHTTP3 bool) *http.Client {
 	// 基础64KB，每增加4个并发增加64KB，最大256KB
 	bufSize := 64 * 1024
 	if concurrency > 4 {
-		bufSize = min(256*1024, 64*1024*((concurrency+3)/4))
+		calculated := 64 * 1024 * ((concurrency + 3) / 4)
+		if calculated < 256*1024 {
+			bufSize = calculated
+		} else {
+			bufSize = 256 * 1024
+		}
 	}
 
 	transport := &http.Transport{
