@@ -3,8 +3,10 @@ package download
 
 import (
 	"bufio"
+	"context"
 	"fmt"
 	"io"
+	"math/rand"
 	"net/http"
 	"os"
 	"strconv"
@@ -13,6 +15,84 @@ import (
 	"sync/atomic"
 	"time"
 )
+
+// RateLimitedReader 限速读取器，使用令牌桶算法
+type RateLimitedReader struct {
+	ctx       context.Context
+	reader    io.Reader
+	rateBytes int64 // 每秒允许的字节数
+	lastRead  time.Time
+	allowed   int64 // 当前时间窗口内已读取的字节数
+	window    time.Duration
+	mu        sync.Mutex
+}
+
+// NewRateLimitedReader 创建限速读取器，rateBytes 为每秒字节数，0表示不限速
+func NewRateLimitedReader(ctx context.Context, r io.Reader, rateBytes int64) io.Reader {
+	if rateBytes <= 0 {
+		return r
+	}
+	return &RateLimitedReader{
+		ctx:       ctx,
+		reader:    r,
+		rateBytes: rateBytes,
+		lastRead:  time.Now(),
+		window:    50 * time.Millisecond,
+	}
+}
+
+func (rl *RateLimitedReader) Read(p []byte) (n int, err error) {
+	select {
+	case <-rl.ctx.Done():
+		return 0, rl.ctx.Err()
+	default:
+	}
+
+	rl.mu.Lock()
+	now := time.Now()
+	elapsed := now.Sub(rl.lastRead)
+
+	if elapsed >= rl.window {
+		rl.allowed = 0
+		rl.lastRead = now
+		elapsed = 0
+	}
+
+	windowLimit := rl.rateBytes * int64(rl.window) / int64(time.Second)
+	if windowLimit < 1 {
+		windowLimit = 1
+	}
+
+	remaining := windowLimit - rl.allowed
+	if remaining <= 0 {
+		sleepTime := rl.window - elapsed
+		if sleepTime > 0 {
+			rl.mu.Unlock()
+			select {
+			case <-rl.ctx.Done():
+				return 0, rl.ctx.Err()
+			case <-time.After(sleepTime):
+			}
+			rl.mu.Lock()
+			rl.allowed = 0
+			rl.lastRead = time.Now()
+			remaining = windowLimit
+		}
+	}
+
+	if int64(len(p)) > remaining {
+		p = p[:remaining]
+	}
+	rl.mu.Unlock()
+
+	n, err = rl.reader.Read(p)
+	if n > 0 {
+		rl.mu.Lock()
+		rl.allowed += int64(n)
+		rl.mu.Unlock()
+	}
+	return n, err
+}
 
 // DownloadedBytes 全局原子计数器，用于跟踪已下载的字节数
 var DownloadedBytes int64
@@ -61,26 +141,11 @@ func putWriter(w *progressWriter) {
 	writerPool.Put(w)
 }
 
-// bufReaderPool 复用 bufio.Reader
-var bufReaderPool = sync.Pool{
-	New: func() interface{} {
-		return bufio.NewReaderSize(nil, 1024*1024) // 默认 1MB 缓冲区
-	},
-}
-
 func getBufReader(r io.Reader, size int) *bufio.Reader {
-	reader := bufReaderPool.Get().(*bufio.Reader)
-	if reader.Size() < size {
-		// 如果池中的 reader 缓冲区太小，创建新的
-		return bufio.NewReaderSize(r, size)
-	}
-	reader.Reset(r)
-	return reader
+	return bufio.NewReaderSize(r, size)
 }
 
-func putBufReader(r *bufio.Reader) {
-	bufReaderPool.Put(r)
-}
+func putBufReader(_ *bufio.Reader) {}
 
 func (pw *progressWriter) Reset(file *os.File, start int64, alreadyWritten int64) {
 	pw.file = file
@@ -195,19 +260,24 @@ func GetProgressBar(percent float64) string {
 }
 
 // DownloadChunkWithCallback 下载文件的一个分块，支持断点续传和进度报告
-// start, end: 分片目标范围
-// written: 已写入字节数（断点续传偏移）
-// bufferSize: 缓冲区大小（字节）
-// onProgress: 定期报告已写入字节数（相对于start的偏移）
-// onComplete: 完成回调
-func DownloadChunkWithCallback(client *http.Client, url string, file *os.File, start, end, written int64, bufferSize int, onProgress func(written int64), onComplete func()) error {
+func DownloadChunkWithCallback(ctx context.Context, client *http.Client, url string, file *os.File, start, end, written int64, bufferSize int, onProgress func(written int64), onComplete func()) error {
+	return DownloadChunkWithHash(ctx, client, url, file, start, end, written, bufferSize, onProgress, onComplete, nil, 0)
+}
+
+// DownloadChunkWithHash 下载文件的一个分块，支持增量哈希计算
+func DownloadChunkWithHash(ctx context.Context, client *http.Client, url string, file *os.File, start, end, written int64, bufferSize int, onProgress func(written int64), onComplete func(), hashWriter io.Writer, rateBytes int64) error {
 	maxRetries := 3
 	var lastErr error
 
 	for attempt := 0; attempt < maxRetries; attempt++ {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		default:
+		}
+
 		actualStart := start + written
 		if actualStart > end {
-			// 该分片已完成
 			if onComplete != nil {
 				onComplete()
 			}
@@ -215,14 +285,20 @@ func DownloadChunkWithCallback(client *http.Client, url string, file *os.File, s
 		}
 
 		if attempt > 0 {
-			fmt.Printf("分块 %d-%d 重试 %d/%d（从 %d 继续），等待 %ds...\n", start, end, attempt, maxRetries-1, actualStart, 1<<(attempt-1))
-			time.Sleep(time.Duration(1<<(attempt-1)) * time.Second)
+			backoff := time.Duration(1<<(attempt-1)) * time.Second
+			jitter := time.Duration(rand.Int63n(int64(backoff / 2)))
+			waitTime := backoff + jitter - (backoff / 4)
+			fmt.Printf("分块 %d-%d 重试 %d/%d（从 %d 继续），等待 %v...\n", start, end, attempt, maxRetries-1, actualStart, waitTime)
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-time.After(waitTime):
+			}
 		}
 
-		accumulated, err := tryDownloadChunkWithProgress(client, url, file, start, end, written, bufferSize, onProgress)
+		accumulated, err := tryDownloadChunkWithProgress(ctx, client, url, file, start, end, written, bufferSize, onProgress, hashWriter, rateBytes)
 		if err != nil {
 			lastErr = err
-			// 更新 written 为实际已写入的字节数，以便下次重试从正确位置继续
 			written += accumulated
 			continue
 		}
@@ -236,15 +312,13 @@ func DownloadChunkWithCallback(client *http.Client, url string, file *os.File, s
 }
 
 // tryDownloadChunkWithProgress 尝试下载，支持进度报告
-// 返回本次会话写入的字节数和错误
-func tryDownloadChunkWithProgress(client *http.Client, url string, file *os.File, start, end, written int64, bufferSize int, onProgress func(written int64)) (int64, error) {
-	req, err := http.NewRequest("GET", url, nil)
+func tryDownloadChunkWithProgress(ctx context.Context, client *http.Client, url string, file *os.File, start, end, written int64, bufferSize int, onProgress func(written int64), hashWriter io.Writer, rateBytes int64) (int64, error) {
+	req, err := http.NewRequestWithContext(ctx, "GET", url, nil)
 	if err != nil {
 		return 0, fmt.Errorf("创建请求失败: %w", err)
 	}
 
 	actualStart := start + written
-	// 预定义的header值避免重复分配，使用strconv直接格式化Range header，避免fmt.Sprintf开销
 	req.Header.Set("Range", "bytes="+strconv.FormatInt(actualStart, 10)+"-"+strconv.FormatInt(end, 10))
 	req.Header.Set("User-Agent", "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36")
 	req.Header.Set("Accept", "application/octet-stream,*/*")
@@ -261,42 +335,41 @@ func tryDownloadChunkWithProgress(client *http.Client, url string, file *os.File
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusPartialContent {
-		// 断点续传必须要求 206 Partial Content，200 OK 会导致下载整个文件重复数据
 		if resp.StatusCode == http.StatusOK && actualStart > 0 {
 			return 0, fmt.Errorf("服务器不支持 Range 请求（返回 200 OK 而非 206），无法断点续传")
 		}
 		if resp.StatusCode != http.StatusOK {
 			return 0, fmt.Errorf("HTTP %d: %s", resp.StatusCode, resp.Status)
 		}
-		// 全新下载允许 200 OK
 	}
 
 	if bufferSize <= 0 {
-		bufferSize = 1024 * 1024 // 默认 1MB
+		bufferSize = 1024 * 1024
 	}
 	writer := getWriter()
 	writer.Reset(file, start, written)
-	// 设置进度报告回调
 	if onProgress != nil {
 		writer.onProgress = onProgress
-		// lastReported 设为 0，这样 w 报告的是本次会话实际写入的字节数（accumulated）
-		// 而不是相对于新分块起始的累计值（alreadyWritten + accumulated）
 		writer.lastReported = 0
 	}
-	// 使用配置的缓冲区大小优化大文件下载性能，临时禁用pool测试
-	// bufReader := bufio.NewReaderSize(resp.Body, bufferSize)
-	bufReader := getBufReader(resp.Body, bufferSize)
-	defer putBufReader(bufReader)
-	// 从pool获取缓冲区进行拷贝，减少GC压力
+
+	var bodyReader io.Reader = resp.Body
+	if rateBytes > 0 {
+		bodyReader = NewRateLimitedReader(ctx, resp.Body, rateBytes)
+	}
+	bufReader := bufio.NewReaderSize(bodyReader, bufferSize)
 	copyBuf := getBuffer(bufferSize)
 	defer putBuffer(copyBuf)
 	expectedLength := end - actualStart + 1
-	_, err = io.CopyBuffer(writer, bufReader, copyBuf)
-	// 检查实际写入字节数是否足够，不足则返回错误触发重试
+
+	var dest io.Writer = writer
+	if hashWriter != nil {
+		dest = io.MultiWriter(writer, hashWriter)
+	}
+	_, err = io.CopyBuffer(dest, bufReader, copyBuf)
 	if err == nil && writer.accumulated < expectedLength {
 		err = fmt.Errorf("服务器返回数据不足: 期望 %d 字节，实际 %d 字节", expectedLength, writer.accumulated)
 	}
-	// 确保最终的写入量被报告（即使未达到阈值）
 	if onProgress != nil && writer.accumulated > 0 {
 		onProgress(writer.accumulated)
 	}

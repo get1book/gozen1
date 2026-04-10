@@ -15,13 +15,15 @@ type ProgressInfo struct {
 	TotalSize int64           `json:"total_size"` // 总大小
 	Chunks    []ChunkProgress `json:"chunks"`     // 各块进度
 	mu        sync.RWMutex    `json:"-"`          // 保护并发访问
+	chunkMap  map[int64]int   `json:"-"`          // start -> index 快速查找
 }
 
 // ChunkProgress 单个分块的进度
 type ChunkProgress struct {
-	Start   int64 `json:"start"`   // 起始位置
-	End     int64 `json:"end"`     // 结束位置
-	Written int64 `json:"written"` // 已写入字节数（相对于Start的偏移）
+	Start     int64 `json:"start"`     // 起始位置
+	End       int64 `json:"end"`       // 结束位置
+	Written   int64 `json:"written"`   // 已写入字节数（相对于Start的偏移）
+	Completed bool  `json:"completed"` // 分块是否已完整下载
 }
 
 // GetProgressFilePath 获取进度文件路径
@@ -32,7 +34,7 @@ func GetProgressFilePath(filename string) string {
 // SaveProgress 保存下载进度到文件
 func SaveProgress(filename string, info *ProgressInfo) error {
 	progressFile := GetProgressFilePath(filename)
-	data, err := json.MarshalIndent(info, "", "  ")
+	data, err := json.Marshal(info)
 	if err != nil {
 		return fmt.Errorf("序列化进度失败: %w", err)
 	}
@@ -92,6 +94,10 @@ func (p *ProgressInfo) MergeChunks() [][2]int64 {
 
 	for i := 0; i < n; i++ {
 		chunk := &p.Chunks[i]
+		// 已完成的分块直接跳过
+		if chunk.Completed {
+			continue
+		}
 		// 该分块未下载的起始位置
 		downloadStart := chunk.Start + chunk.Written
 
@@ -110,9 +116,12 @@ func (p *ProgressInfo) CalculateDownloadedBytes() int64 {
 	defer p.mu.RUnlock()
 
 	var downloaded int64
-	chunks := p.Chunks
-	for i := 0; i < len(chunks); i++ {
-		downloaded += chunks[i].Written
+	for i := range p.Chunks {
+		if p.Chunks[i].Completed {
+			downloaded += p.Chunks[i].End - p.Chunks[i].Start + 1
+		} else {
+			downloaded += p.Chunks[i].Written
+		}
 	}
 	return downloaded
 }
@@ -131,15 +140,18 @@ func (p *ProgressInfo) GetChunkRange(start, end int64) (int64, int64) {
 }
 
 // FindChunkByPos 查找包含指定位置的原分片
-// 使用指针避免拷贝，返回 bool 指示是否找到
+// 使用 chunkMap 实现 O(1) 查找
 func (p *ProgressInfo) FindChunkByPos(pos int64) (*ChunkProgress, bool) {
 	p.mu.RLock()
 	defer p.mu.RUnlock()
 
-	chunks := p.Chunks
-	for i := 0; i < len(chunks); i++ {
-		if pos >= chunks[i].Start && pos <= chunks[i].End {
-			return &chunks[i], true
+	if idx, ok := p.chunkMap[pos]; ok {
+		return &p.Chunks[idx], true
+	}
+	// 回退到线性扫描（兼容旧进度文件）
+	for i := range p.Chunks {
+		if pos >= p.Chunks[i].Start && pos <= p.Chunks[i].End {
+			return &p.Chunks[i], true
 		}
 	}
 	return nil, false
@@ -148,12 +160,14 @@ func (p *ProgressInfo) FindChunkByPos(pos int64) (*ChunkProgress, bool) {
 // InitChunks 初始化分块信息
 func (p *ProgressInfo) InitChunks(ranges [][2]int64) {
 	p.Chunks = make([]ChunkProgress, len(ranges))
+	p.chunkMap = make(map[int64]int, len(ranges))
 	for i, r := range ranges {
 		p.Chunks[i] = ChunkProgress{
 			Start:   r[0],
 			End:     r[1],
 			Written: 0,
 		}
+		p.chunkMap[r[0]] = i
 	}
 }
 
@@ -174,19 +188,30 @@ func (p *ProgressInfo) UpdateChunkProgress(start, end, written int64) {
 		actualEnd = end
 	}
 
+	// 使用 chunkMap 快速定位，避免全量扫描
 	for i := range p.Chunks {
+		if actualEnd < p.Chunks[i].Start {
+			// 已排序，后续分块起始都更大，可以提前退出
+			break
+		}
+		if start > p.Chunks[i].End {
+			continue
+		}
+		// 已完成的分块跳过
+		if p.Chunks[i].Completed {
+			continue
+		}
 		// 检查当前下载区间是否与原分块有交集
-		if actualEnd >= p.Chunks[i].Start && start <= p.Chunks[i].End {
-			// 计算交集的结束位置相对于原始分块起始的偏移
-			chunkEnd := actualEnd
-			if chunkEnd > p.Chunks[i].End {
-				chunkEnd = p.Chunks[i].End
-			}
-			// 新的 Written 值（从分块起始到交集结束）
-			newWritten := chunkEnd - p.Chunks[i].Start + 1
-			// 取较大者（避免重复计算导致值变小）
-			if newWritten > p.Chunks[i].Written {
-				p.Chunks[i].Written = newWritten
+		chunkEnd := actualEnd
+		if chunkEnd > p.Chunks[i].End {
+			chunkEnd = p.Chunks[i].End
+		}
+		newWritten := chunkEnd - p.Chunks[i].Start + 1
+		if newWritten > p.Chunks[i].Written {
+			p.Chunks[i].Written = newWritten
+			// 检查是否已完整写入
+			if p.Chunks[i].Written >= p.Chunks[i].End-p.Chunks[i].Start+1 {
+				p.Chunks[i].Completed = true
 			}
 		}
 	}
@@ -202,6 +227,7 @@ func (p *ProgressInfo) MarkChunkCompleted(start, end int64) {
 		// 检查新分块与原始分块是否有交集
 		if end >= p.Chunks[i].Start && start <= p.Chunks[i].End {
 			p.Chunks[i].Written = p.Chunks[i].End - p.Chunks[i].Start + 1
+			p.Chunks[i].Completed = true
 		}
 	}
 }

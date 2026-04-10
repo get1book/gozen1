@@ -12,25 +12,91 @@ import (
 	"gozen/internal/platform"
 )
 
+var dnsCache = &struct {
+	mu   sync.RWMutex
+	data map[string][]net.IPAddr
+}{
+	data: make(map[string][]net.IPAddr),
+}
+
+func resolveWithCache(ctx context.Context, network, address string) ([]net.IPAddr, error) {
+	host, _, err := net.SplitHostPort(address)
+	if err != nil {
+		return net.DefaultResolver.LookupIPAddr(ctx, address)
+	}
+
+	dnsCache.mu.RLock()
+	ips, ok := dnsCache.data[host]
+	dnsCache.mu.RUnlock()
+
+	if ok {
+		return ips, nil
+	}
+
+	dnsCache.mu.Lock()
+	defer dnsCache.mu.Unlock()
+
+	if ips, ok := dnsCache.data[host]; ok {
+		return ips, nil
+	}
+
+	ips, err = net.DefaultResolver.LookupIPAddr(ctx, host)
+	if err != nil {
+		return nil, err
+	}
+	dnsCache.data[host] = ips
+	return ips, nil
+}
+
+func dialContextWithDNSCache(ctx context.Context, network, address string) (net.Conn, error) {
+	ips, err := resolveWithCache(ctx, network, address)
+	if err != nil {
+		return nil, err
+	}
+
+	_, port, err := net.SplitHostPort(address)
+	if err != nil {
+		return nil, err
+	}
+
+	var firstErr error
+	for _, ip := range ips {
+		dialer := net.Dialer{
+			Timeout:   30 * time.Second,
+			KeepAlive: 30 * time.Second,
+			DualStack: true,
+		}
+		if platform.TcpFastOpenEnabled {
+			dialer.Control = func(network, address string, c syscall.RawConn) error {
+				return c.Control(func(fd uintptr) {
+					syscall.SetsockoptInt(int(fd), syscall.IPPROTO_TCP, 23, 1)
+					platform.EnableTCPCongestion(int(fd))
+				})
+			}
+		}
+		conn, err := dialer.DialContext(ctx, network, net.JoinHostPort(ip.IP.String(), port))
+		if err == nil {
+			return conn, nil
+		}
+		if firstErr == nil {
+			firstErr = err
+		}
+	}
+	return nil, firstErr
+}
+
 // CreateHTTPClient 创建HTTP客户端，支持HTTP/3和TCP Fast Open
 func CreateHTTPClient(concurrency int, useHTTP3 bool) *http.Client {
 
-	dialer := &net.Dialer{
-		Timeout:   30 * time.Second,
-		KeepAlive: 30 * time.Second,
-		DualStack: true,
-	}
-
-	if platform.TcpFastOpenEnabled {
-		dialer.Control = func(network, address string, c syscall.RawConn) error {
-			return c.Control(func(fd uintptr) {
-				syscall.SetsockoptInt(int(fd), syscall.IPPROTO_TCP, 23, 1)
-			})
-		}
+	// 根据并发数动态调整缓冲区大小
+	// 基础64KB，每增加4个并发增加64KB，最大256KB
+	bufSize := 64 * 1024
+	if concurrency > 4 {
+		bufSize = min(256*1024, 64*1024*((concurrency+3)/4))
 	}
 
 	transport := &http.Transport{
-		DialContext:           dialer.DialContext,
+		DialContext:           dialContextWithDNSCache,
 		MaxIdleConns:          100,              // 全局最大空闲连接
 		MaxIdleConnsPerHost:   concurrency * 2,  // 每主机空闲连接数
 		MaxConnsPerHost:       concurrency * 2,  // 每主机最大连接数
@@ -41,8 +107,8 @@ func CreateHTTPClient(concurrency int, useHTTP3 bool) *http.Client {
 		DisableCompression:    true,             // 禁用压缩（Range请求）
 		DisableKeepAlives:     false,            // 启用Keep-Alive
 		ForceAttemptHTTP2:     true,             // 强制尝试HTTP/2
-		WriteBufferSize:       64 * 1024,        // 写缓冲区64KB
-		ReadBufferSize:        64 * 1024,        // 读缓冲区64KB
+		WriteBufferSize:       bufSize,          // 动态写缓冲区
+		ReadBufferSize:        bufSize,          // 动态读缓冲区
 	}
 
 	return &http.Client{
