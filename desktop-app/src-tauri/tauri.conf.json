@@ -1,0 +1,79 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "Gozen Desktop",
+  "version": "1.0.0",
+  "identifier": "com.gozen.desktop",
+  "build": {
+    "beforeDevCommand": "npm run dev",
+    "devUrl": "http://localhost:1420",
+    "beforeBuildCommand": "npm run build",
+    "frontendDist": "../dist"
+  },
+  "app": {
+    "withGlobalTauri": false,
+    "windows": [
+      {
+        "label": "main",
+        "title": "Gozen Desktop Downloader",
+        "width": 1200,
+        "height": 800,
+        "minWidth": 800,
+        "minHeight": 600,
+        "resizable": true,
+        "fullscreen": false,
+        "decorations": true,
+        "transparent": false,
+        "center": true
+      }
+    ],
+    "security": {
+      "csp": null
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": ["deb", "rpm", "AppImage"],
+    "icon": [
+      "icons/32x32.png",
+      "icons/128x128.png",
+      "icons/128x128@2x.png",
+      "icons/icon.icns",
+      "icons/icon.ico"
+    ],
+    "category": "Utility",
+    "shortDescription": "A modern desktop downloader built with Tauri 2",
+    "longDescription": "Gozen Desktop is a high-performance download manager built with Tauri 2, Vue 3 and Rust. Features include multi-threaded downloads, pause/resume support, speed limiting, and native Wayland support on Linux.",
+    "resources": [],
+    "linux": {
+      "deb": {
+        "depends": []
+      },
+      "rpm": {
+        "depends": []
+      }
+    }
+  },
+  "plugins": {
+    "shell": {
+      "open": true,
+      "sidecar": true,
+      "scope": [
+        {
+          "name": "gozen-core",
+          "cmd": "gozen",
+          "args": true
+        }
+      ]
+    },
+    "dialog": {},
+    "fs": {},
+    "updater": {
+      "active": true,
+      "endpoints": [
+        "https://github.com/gozen/gozen-desktop/releases/latest/download/latest.json"
+      ],
+      "dialog": true,
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDhCNEQzRjQ1NkE3RTlCMjQKUldRa2hGK2xQMnNKZmxCVmFqWXJkMlpYVUxQRGRQQmRYYnNYNzRrWnJwWnNLYkNFUjBqeUYvUUEK"
+    }
+  }
+}

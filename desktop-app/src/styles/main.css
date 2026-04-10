@@ -1,0 +1,76 @@
+:root {
+  --app-bg: #1a1a2e;
+  --app-surface: #16213e;
+  --app-primary: #667eea;
+  --app-secondary: #764ba2;
+  --app-accent: #0ea5e9;
+  --app-success: #10b981;
+  --app-warning: #f59e0b;
+  --app-error: #ef4444;
+  --app-text: #e2e8f0;
+  --app-text-muted: #94a3b8;
+  --app-border: #334155;
+}
+
+* {
+  margin: 0;
+  padding: 0;
+  box-sizing: border-box;
+}
+
+body {
+  font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Oxygen, Ubuntu, Cantarell, sans-serif;
+  background-color: var(--app-bg);
+  color: var(--app-text);
+  line-height: 1.6;
+}
+
+#app {
+  height: 100vh;
+  width: 100vw;
+  overflow: hidden;
+}
+
+/* Scrollbar styling */
+::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+
+::-webkit-scrollbar-track {
+  background: var(--app-surface);
+}
+
+::-webkit-scrollbar-thumb {
+  background: var(--app-border);
+  border-radius: 4px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: var(--app-primary);
+}
+
+/* Utility classes */
+.text-primary {
+  color: var(--app-primary);
+}
+
+.text-success {
+  color: var(--app-success);
+}
+
+.text-error {
+  color: var(--app-error);
+}
+
+.text-warning {
+  color: var(--app-warning);
+}
+
+.bg-surface {
+  background-color: var(--app-surface);
+}
+
+.border-default {
+  border-color: var(--app-border);
+}
