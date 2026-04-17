@@ -28,6 +28,14 @@ Thumbs.db
 /dist/
 /build/
 *.log
+
+# Worktrees (isolated workspaces)
+/.worktrees/
+worktrees/
+
+# Desktop build
+/release/
+/node_modules/
 100_PERCENT_COMPLETE.md
 FINAL_COMPLETION_REPORT.md
 FINAL_REPORT.md
