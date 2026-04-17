@@ -6,7 +6,6 @@ import (
 	"io"
 	"os"
 	"strings"
-	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -42,8 +41,10 @@ func BenchmarkRateLimitedReader(b *testing.B) {
 
 		for i := 0; i < b.N; i++ {
 			reader.Reset(data)
-			limitedReader.(*RateLimitedReader).lastRead = limitedReader.(*RateLimitedReader).lastRead.Add(-1 * time.Second)
-			limitedReader.(*RateLimitedReader).allowed = 0
+			// 重置限速器状态
+			rl := limitedReader.(*RateLimitedReader)
+			rl.used.Store(0)
+			rl.windowEnd = time.Now().Add(time.Duration(rl.window))
 			n, err := limitedReader.Read(buf)
 			if err != nil && err != io.EOF {
 				b.Fatalf("unexpected error: %v", err)
@@ -63,7 +64,7 @@ func BenchmarkRateLimitedReaderConcurrent(b *testing.B) {
 		b.ReportAllocs()
 		for i := 0; i < b.N; i++ {
 			reader := strings.NewReader(data)
-			limitedReader := NewRateLimitedReader(ctx, reader, rateBytes)
+			limitedReader := NewRateLimitedReader(ctx, reader, rateBytes).(*RateLimitedReader)
 			buf := make([]byte, 1024)
 			_, _ = limitedReader.Read(buf)
 		}
@@ -144,7 +145,7 @@ func BenchmarkShowProgress(b *testing.B) {
 		b.ReportAllocs()
 		b.RunParallel(func(pb *testing.PB) {
 			for pb.Next() {
-				atomic.AddInt64(&DownloadedBytes, 1024)
+				DownloadedBytes.Add(1024)
 			}
 		})
 	})

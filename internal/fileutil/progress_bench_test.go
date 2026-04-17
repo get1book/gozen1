@@ -2,6 +2,7 @@ package fileutil
 
 import (
 	"encoding/json"
+	"fmt"
 	"os"
 	"testing"
 )
@@ -10,7 +11,7 @@ import (
 func BenchmarkProgressInfo(b *testing.B) {
 	b.Run("InitChunks", func(b *testing.B) {
 		for _, numChunks := range []int{4, 8, 16, 32, 64} {
-			b.Run(string(rune(numChunks)), func(b *testing.B) {
+			b.Run(fmt.Sprintf("Chunks=%d", numChunks), func(b *testing.B) {
 				ranges := make([][2]int64, numChunks)
 				chunkSize := int64(1024 * 1024 * 100) // 100MB per chunk
 				for i := 0; i < numChunks; i++ {
@@ -29,7 +30,7 @@ func BenchmarkProgressInfo(b *testing.B) {
 
 	b.Run("UpdateChunkProgress", func(b *testing.B) {
 		for _, numChunks := range []int{4, 8, 16, 32} {
-			b.Run(string(rune(numChunks)), func(b *testing.B) {
+			b.Run(fmt.Sprintf("Chunks=%d", numChunks), func(b *testing.B) {
 				ranges := make([][2]int64, numChunks)
 				chunkSize := int64(1024 * 1024 * 100)
 				for i := 0; i < numChunks; i++ {
@@ -54,7 +55,7 @@ func BenchmarkProgressInfo(b *testing.B) {
 
 	b.Run("FindChunkByPos", func(b *testing.B) {
 		for _, numChunks := range []int{4, 8, 16, 32, 64} {
-			b.Run(string(rune(numChunks)), func(b *testing.B) {
+			b.Run(fmt.Sprintf("Chunks=%d", numChunks), func(b *testing.B) {
 				ranges := make([][2]int64, numChunks)
 				chunkSize := int64(1024 * 1024 * 100)
 				for i := 0; i < numChunks; i++ {
@@ -76,7 +77,7 @@ func BenchmarkProgressInfo(b *testing.B) {
 
 	b.Run("CalculateDownloadedBytes", func(b *testing.B) {
 		for _, numChunks := range []int{4, 8, 16, 32, 64} {
-			b.Run(string(rune(numChunks)), func(b *testing.B) {
+			b.Run(fmt.Sprintf("Chunks=%d", numChunks), func(b *testing.B) {
 				ranges := make([][2]int64, numChunks)
 				chunkSize := int64(1024 * 1024 * 100)
 				for i := 0; i < numChunks; i++ {
@@ -106,7 +107,7 @@ func BenchmarkProgressInfo(b *testing.B) {
 func BenchmarkSaveLoadProgress(b *testing.B) {
 	b.Run("SaveProgress", func(b *testing.B) {
 		for _, numChunks := range []int{4, 8, 16, 32} {
-			b.Run(string(rune(numChunks)), func(b *testing.B) {
+			b.Run(fmt.Sprintf("Chunks=%d", numChunks), func(b *testing.B) {
 				ranges := make([][2]int64, numChunks)
 				chunkSize := int64(1024 * 1024 * 100)
 				for i := 0; i < numChunks; i++ {
@@ -137,7 +138,7 @@ func BenchmarkSaveLoadProgress(b *testing.B) {
 
 	b.Run("LoadProgress", func(b *testing.B) {
 		for _, numChunks := range []int{4, 8, 16, 32} {
-			b.Run(string(rune(numChunks)), func(b *testing.B) {
+			b.Run(fmt.Sprintf("Chunks=%d", numChunks), func(b *testing.B) {
 				ranges := make([][2]int64, numChunks)
 				chunkSize := int64(1024 * 1024 * 100)
 				for i := 0; i < numChunks; i++ {
@@ -174,7 +175,7 @@ func BenchmarkSaveLoadProgress(b *testing.B) {
 func BenchmarkMergeChunks(b *testing.B) {
 	b.Run("MergeChunks", func(b *testing.B) {
 		for _, numChunks := range []int{4, 8, 16, 32, 64} {
-			b.Run(string(rune(numChunks)), func(b *testing.B) {
+			b.Run(fmt.Sprintf("Chunks=%d", numChunks), func(b *testing.B) {
 				ranges := make([][2]int64, numChunks)
 				chunkSize := int64(1024 * 1024 * 100)
 				for i := 0; i < numChunks; i++ {
@@ -255,7 +256,7 @@ func BenchmarkProgressInfoConcurrent(b *testing.B) {
 func BenchmarkProgressInfoSerialization(b *testing.B) {
 	b.Run("Marshal", func(b *testing.B) {
 		for _, numChunks := range []int{4, 8, 16, 32, 64} {
-			b.Run(string(rune(numChunks)), func(b *testing.B) {
+			b.Run(fmt.Sprintf("Chunks=%d", numChunks), func(b *testing.B) {
 				ranges := make([][2]int64, numChunks)
 				chunkSize := int64(1024 * 1024 * 100)
 				for i := 0; i < numChunks; i++ {
@@ -278,7 +279,7 @@ func BenchmarkProgressInfoSerialization(b *testing.B) {
 
 	b.Run("Unmarshal", func(b *testing.B) {
 		for _, numChunks := range []int{4, 8, 16, 32, 64} {
-			b.Run(string(rune(numChunks)), func(b *testing.B) {
+			b.Run(fmt.Sprintf("Chunks=%d", numChunks), func(b *testing.B) {
 				ranges := make([][2]int64, numChunks)
 				chunkSize := int64(1024 * 1024 * 100)
 				for i := 0; i < numChunks; i++ {

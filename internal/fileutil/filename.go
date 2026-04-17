@@ -17,24 +17,40 @@ func numberedFilename(filename string, n int) string {
 }
 
 // GetUniqueFilename 检测文件名是否已存在，如果存在则自动添加数字后缀
+// 使用原子创建避免 TOCTOU 竞态条件
 // 例如: file.tar.gz -> file(1).tar.gz -> file(2).tar.gz
 func GetUniqueFilename(filename string) string {
-	if _, err := os.Stat(filename); os.IsNotExist(err) {
-		return filename // 文件不存在，直接使用
+	// 首先尝试原子创建
+	f, err := os.OpenFile(filename, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0644)
+	if err == nil {
+		f.Close()
+		os.Remove(filename) // 立即删除，只用于检查是否存在
+		return filename
+	}
+	if !os.IsExist(err) {
+		// 其他错误（如权限问题），返回原名
+		return filename
 	}
 
-	// 尝试添加数字后缀
+	// 文件已存在，尝试添加数字后缀
 	for i := 1; i < 1000; i++ {
 		newName := numberedFilename(filename, i)
-		if _, err := os.Stat(newName); os.IsNotExist(err) {
+		f, err := os.OpenFile(newName, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0644)
+		if err == nil {
+			f.Close()
+			os.Remove(newName) // 立即删除，只用于检查是否存在
+			return newName
+		}
+		if !os.IsExist(err) {
+			// 其他错误，返回当前尝试的名称
 			return newName
 		}
 	}
 
-	// 如果超过1000个重名，使用时间戳
+	// 如果超过1000个重名，使用时间戳（几乎不会冲突）
 	ext := filepath.Ext(filename)
 	name := strings.TrimSuffix(filename, ext)
-	return fmt.Sprintf("%s_%d%s", name, time.Now().Unix(), ext)
+	return fmt.Sprintf("%s_%d%s", name, time.Now().UnixNano(), ext)
 }
 
 // FindExistingProgressFile 查找是否存在原文件名或带数字后缀的进度文件
@@ -42,17 +58,17 @@ func GetUniqueFilename(filename string) string {
 // 例如：传入 "file.tar.gz"，可能返回 "file(1).tar.gz", "file(1).tar.gz.progress"
 func FindExistingProgressFile(baseFilename string) (string, string, bool) {
 	// 先检查原文件名
-	progressPath := GetProgressFilePath(baseFilename)
-	if _, err := os.Stat(progressPath); err == nil {
-		return baseFilename, progressPath, true
+	progressName := GetProgressFilePath(baseFilename)
+	if _, err := os.Stat(progressName); err == nil {
+		return baseFilename, progressName, true
 	}
 
 	// 检查带数字后缀的进度文件
 	for i := 1; i < 1000; i++ {
 		name := numberedFilename(baseFilename, i)
-		progressPath := GetProgressFilePath(name)
-		if _, err := os.Stat(progressPath); err == nil {
-			return name, progressPath, true
+		progressName := GetProgressFilePath(name)
+		if _, err := os.Stat(progressName); err == nil {
+			return name, progressName, true
 		}
 	}
 

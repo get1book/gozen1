@@ -9,12 +9,17 @@ import (
 	"net/http"
 	"os"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"gozen/internal/download"
 	"gozen/internal/fileutil"
 	"gozen/internal/netutil"
+)
+
+// 并发安全的随机数生成器
+var (
+	dlRngMu sync.Mutex
+	dlRng   = rand.New(rand.NewSource(time.Now().UnixNano()))
 )
 
 // ErrCanceled 用户主动取消下载
@@ -23,9 +28,19 @@ var ErrCanceled = errors.New("下载已取消")
 // backoffDuration 计算指数退避时间（带抖动）
 // base=1s, 第1次重试=1s±抖动, 第2次=2s±抖动, 第3次=4s±抖动
 func backoffDuration(attempt int) time.Duration {
+	if attempt < 0 {
+		attempt = 0
+	}
+	// 限制最大退避时间，防止 int64 溢出（2^30 秒约 34 年）
+	if attempt > 30 {
+		attempt = 30
+	}
+
 	base := time.Second << attempt // 2^attempt 秒
-	jitter := time.Duration(rand.Int63n(int64(base / 2)))
-	return base + jitter - (base / 4) // 抖动范围: base*0.75 ~ base*1.25
+	dlRngMu.Lock()
+	jitter := time.Duration(dlRng.Int63n(int64(base / 2)))
+	dlRngMu.Unlock()
+	return base/2 + jitter // 抖动范围: base*0.5 ~ base*1.0
 }
 
 // ProgressCallback 进度回调函数
@@ -91,7 +106,7 @@ func (d *Downloader) DownloadWithFailover(ctx context.Context, candidateURLs []s
 	for len(availableURLs) > 0 {
 		select {
 		case <-ctx.Done():
-			return ctx.Err()
+			return fmt.Errorf("下载被取消: %w", ctx.Err())
 		default:
 		}
 
@@ -116,7 +131,7 @@ func (d *Downloader) DownloadWithFailover(ctx context.Context, candidateURLs []s
 			fmt.Printf("还有 %d 个源可用，重新测速选择...\n", len(availableURLs))
 			select {
 			case <-ctx.Done():
-				return ctx.Err()
+				return fmt.Errorf("下载被取消: %w", ctx.Err())
 			case <-time.After(backoffDuration(1)):
 			}
 		}
@@ -135,14 +150,14 @@ func (d *Downloader) tryDownloadFromURL(ctx context.Context, urlStr, filename st
 	for i := 0; i < 3; i++ {
 		select {
 		case <-ctx.Done():
-			return ctx.Err()
+			return fmt.Errorf("获取文件元数据被取消: %w", ctx.Err())
 		default:
 		}
 		if i > 0 {
 			fmt.Printf("获取文件信息失败，第%d次重试...\n", i)
 			select {
 			case <-ctx.Done():
-				return ctx.Err()
+				return fmt.Errorf("获取文件元数据被取消: %w", ctx.Err())
 			case <-time.After(backoffDuration(i - 1)):
 			}
 		}
@@ -186,17 +201,21 @@ func (d *Downloader) tryDownloadFromURL(ctx context.Context, urlStr, filename st
 	if err := d.doDownload(ctx, urlStr, file, totalSize, concurrency, filename); err != nil {
 		if errors.Is(err, context.Canceled) {
 			fmt.Println("\n下载已取消，进度已保存")
-			return ErrCanceled
+			// 注意：取消时不删除不完整文件，以便用户可以恢复下载
+			// 这与错误情况不同，错误时会删除不完整文件
+			return fmt.Errorf("%w: %w", ErrCanceled, err)
 		}
-		return err
+		// 其他错误情况，删除不完整文件
+		os.Remove(filename)
+		return fmt.Errorf("下载失败: %w", err)
 	}
 
 	// 4. 验证校验和
 	if d.checksum != "" {
 		fmt.Println("正在验证文件校验和...")
-		if !fileutil.VerifyChecksum(filename, d.checksum) {
+		if err := fileutil.VerifyChecksum(filename, d.checksum); err != nil {
 			os.Remove(filename)
-			return fmt.Errorf("校验和验证失败")
+			return fmt.Errorf("校验和验证失败: %w", err)
 		}
 		fmt.Println("校验和验证通过")
 	}
@@ -204,20 +223,47 @@ func (d *Downloader) tryDownloadFromURL(ctx context.Context, urlStr, filename st
 	return nil
 }
 
-// doDownload 执行实际的分块下载，支持断点续传
+// doDownload 执行实际的分块下载，支持断点续传（已拆分为多个子函数提高可读性）
 func (d *Downloader) doDownload(ctx context.Context, urlStr string, file *os.File, totalSize int64, concurrency int, filename string) error {
-
-	var wg sync.WaitGroup
-	// 使用共享信号量（TUI 模式）或本地信号量（CLI 模式）
+	// 1. 初始化信号量和通道
 	sem := d.sem
 	if sem == nil {
 		sem = make(chan struct{}, concurrency)
 	}
 	stopCh := make(chan struct{})
 	doneCh := make(chan struct{})
-	errCh := make(chan error, concurrency*2)
+	errCh := make(chan error, concurrency*4) // 增大缓冲区避免阻塞
 
-	// 加载或创建进度信息
+	// 2. 加载进度和计算分块
+	progress, chunks, err := d.initProgress(filename, urlStr, totalSize, concurrency)
+	if err != nil {
+		return err
+	}
+	if len(chunks) == 0 {
+		fmt.Println("文件已完整下载")
+		// 删除进度文件
+		if err := fileutil.RemoveProgress(filename); err != nil {
+			fmt.Printf("删除进度文件失败: %v\n", err)
+		}
+		return nil
+	}
+
+	// 3. 启动 TUI 进度报告
+	reportStopCh := d.startProgressReporter(progress, stopCh, doneCh, len(chunks))
+
+	// 4. 启动进度保存
+	completedCh, saveWg := d.startProgressSaver(filename, progress, len(chunks))
+
+	// 5. 启动下载协程
+	var wg sync.WaitGroup
+	d.startDownloadWorkers(ctx, &wg, sem, chunks, progress, file, urlStr, completedCh, errCh)
+
+	// 6. 等待完成并清理
+	return d.finishDownload(&wg, completedCh, saveWg, errCh, stopCh, doneCh, reportStopCh, progress, filename)
+}
+
+// initProgress 加载或创建进度信息，计算分块
+func (d *Downloader) initProgress(filename, urlStr string, totalSize int64, concurrency int) (*fileutil.ProgressInfo, [][2]int64, error) {
 	progress, err := fileutil.LoadProgress(filename)
 	if err != nil {
 		fmt.Printf("加载进度失败: %v，将重新开始下载\n", err)
@@ -234,7 +280,7 @@ func (d *Downloader) doDownload(ctx context.Context, urlStr string, file *os.Fil
 	if progress != nil {
 		chunks = progress.MergeChunks()
 		downloaded := progress.CalculateDownloadedBytes()
-		atomic.StoreInt64(&download.DownloadedBytes, downloaded)
+		download.DownloadedBytes.Store(downloaded)
 		fmt.Printf("检测到未完成下载，已下载 %.1f MB，继续下载...\n", float64(downloaded)/1024/1024)
 	} else {
 		chunks = download.CalculateChunks(totalSize, concurrency)
@@ -245,13 +291,13 @@ func (d *Downloader) doDownload(ctx context.Context, urlStr string, file *os.Fil
 		progress.InitChunks(chunks)
 	}
 
-	if len(chunks) == 0 {
-		fmt.Println("文件已完整下载")
-		return nil
-	}
+	return progress, chunks, nil
+}
 
-	// TUI 进度报告协程
+// startProgressReporter 启动 TUI 进度报告协程
+func (d *Downloader) startProgressReporter(progress *fileutil.ProgressInfo, stopCh, doneCh chan struct{}, chunkCount int) chan struct{} {
 	var reportStopCh chan struct{}
+
 	if d.progressCallback != nil && d.itemIndex >= 0 {
 		reportStopCh = make(chan struct{})
 		go func() {
@@ -273,33 +319,39 @@ func (d *Downloader) doDownload(ctx context.Context, urlStr string, file *os.Fil
 	}
 
 	if d.showProgress {
-		go download.ShowProgress(totalSize, stopCh, doneCh)
-		fmt.Printf("使用 %d 个分块下载\n", len(chunks))
+		go download.ShowProgress(progress.TotalSize, stopCh, doneCh)
+		fmt.Printf("使用 %d 个分块下载\n", chunkCount)
 	}
 
-	// 启动进度保存协程
-	completedCh := make(chan [2]int64, len(chunks)*10)
+	return reportStopCh
+}
+
+// startProgressSaver 启动进度保存协程
+func (d *Downloader) startProgressSaver(filename string, progress *fileutil.ProgressInfo, chunkCount int) (chan [2]int64, *sync.WaitGroup) {
+	completedCh := make(chan [2]int64, chunkCount*10)
 	var saveWg sync.WaitGroup
 	saveWg.Add(1)
-	var lastSaveTime time.Time
+
 	go func() {
 		defer saveWg.Done()
 		ticker := time.NewTicker(d.progressSaveInterval)
 		defer ticker.Stop()
 		hasPending := false
+		lastSaveTime := time.Now()
+
 		for {
 			select {
 			case _, ok := <-completedCh:
 				if !ok {
+					// 下载完成，同步保存确保数据完整
 					if err := fileutil.SaveProgress(filename, progress); err != nil {
 						fmt.Printf("\n保存进度失败: %v\n", err)
 					}
 					return
 				}
+				// 使用异步保存，不阻塞下载流程
 				if time.Since(lastSaveTime) >= d.progressSaveInterval {
-					if err := fileutil.SaveProgress(filename, progress); err != nil {
-						fmt.Printf("\n保存进度失败: %v\n", err)
-					}
+					fileutil.SaveProgressAsync(filename, progress)
 					lastSaveTime = time.Now()
 					hasPending = false
 				} else {
@@ -307,9 +359,7 @@ func (d *Downloader) doDownload(ctx context.Context, urlStr string, file *os.Fil
 				}
 			case <-ticker.C:
 				if hasPending {
-					if err := fileutil.SaveProgress(filename, progress); err != nil {
-						fmt.Printf("\n保存进度失败: %v\n", err)
-					}
+					fileutil.SaveProgressAsync(filename, progress)
 					lastSaveTime = time.Now()
 					hasPending = false
 				}
@@ -317,7 +367,14 @@ func (d *Downloader) doDownload(ctx context.Context, urlStr string, file *os.Fil
 		}
 	}()
 
-	// 启动下载协程
+	return completedCh, &saveWg
+}
+
+// startDownloadWorkers 启动下载协程
+func (d *Downloader) startDownloadWorkers(ctx context.Context, wg *sync.WaitGroup, sem chan struct{}, chunks [][2]int64,
+	progress *fileutil.ProgressInfo, file *os.File, urlStr string, completedCh chan [2]int64, errCh chan error) {
+
+	chunkCount := len(chunks)
 	for _, chunk := range chunks {
 		wg.Add(1)
 		chunk := chunk
@@ -326,57 +383,80 @@ func (d *Downloader) doDownload(ctx context.Context, urlStr string, file *os.Fil
 			sem <- struct{}{}
 			defer func() { <-sem }()
 
-			start, end := chunk[0], chunk[1]
-			var written int64 = 0
-			if origChunk, found := progress.FindChunkByPos(start); found {
-				if origChunk.Completed {
-					return
-				}
-				if start < origChunk.Start+origChunk.Written {
-					written = origChunk.Start + origChunk.Written - start
-					chunkSize := end - start + 1
-					if written > chunkSize {
-						written = chunkSize
-					}
-				}
-			}
-
-			onProgress := func(w int64) {
-				progress.UpdateChunkProgress(start, end, w)
-				select {
-				case completedCh <- [2]int64{start, end}:
-				case <-ctx.Done():
-				}
-			}
-
-			onComplete := func() {
-				progress.MarkChunkCompleted(start, end)
-				select {
-				case completedCh <- [2]int64{start, end}:
-				case <-ctx.Done():
-				}
-			}
-
-			chunkRate := int64(0)
-			if d.rateBytes > 0 && len(chunks) > 0 {
-				chunkRate = d.rateBytes / int64(len(chunks))
-				if chunkRate < 1 {
-					chunkRate = 1
-				}
-			}
-
-			if err := download.DownloadChunkWithHash(ctx, d.client, urlStr, file, start, end, written, d.bufferSize, onProgress, onComplete, nil, chunkRate); err != nil {
-				select {
-				case errCh <- err:
-				default:
-				}
-			}
+			d.downloadSingleChunk(ctx, chunk, progress, file, urlStr, completedCh, errCh, chunkCount)
 		}()
 	}
+}
 
+// downloadSingleChunk 下载单个分块（带重试和进度报告）
+func (d *Downloader) downloadSingleChunk(ctx context.Context, chunk [2]int64, progress *fileutil.ProgressInfo,
+	file *os.File, urlStr string, completedCh chan [2]int64, errCh chan error, chunkCount int) {
+
+	start, end := chunk[0], chunk[1]
+	var written int64 = 0
+
+	// 检查是否已有进度
+	if origChunk, found := progress.FindChunkByPos(start); found {
+		if origChunk.Completed {
+			return
+		}
+		if start < origChunk.Start+origChunk.Written {
+			written = origChunk.Start + origChunk.Written - start
+			chunkSize := end - start + 1
+			if written > chunkSize {
+				written = chunkSize
+			}
+		}
+	}
+
+	// 进度回调
+	onProgress := func(w int64) {
+		progress.UpdateChunkProgress(start, end, w)
+		select {
+		case completedCh <- [2]int64{start, end}:
+		case <-ctx.Done():
+		}
+	}
+
+	// 完成回调
+	onComplete := func() {
+		progress.MarkChunkCompleted(start, end)
+		select {
+		case completedCh <- [2]int64{start, end}:
+		case <-ctx.Done():
+		}
+	}
+
+	// 计算分块限速
+	chunkRate := int64(0)
+	if d.rateBytes > 0 && chunkCount > 0 {
+		// 注意：整数除法会导致精度损失，实际总限速可能略低于配置值
+		// 例如：rateBytes=10MB, chunkCount=3，则每块限速为3.33MB，但整数除法为3MB，总限速为9MB
+		// 这是可接受的权衡，因为实现共享令牌桶会增加复杂度
+		chunkRate = d.rateBytes / int64(chunkCount)
+		if chunkRate < 1 {
+			chunkRate = 1
+		}
+	}
+
+	// 执行下载
+	if err := download.DownloadChunkWithHash(ctx, d.client, urlStr, file, start, end, written, d.bufferSize, onProgress, onComplete, nil, chunkRate); err != nil {
+		errCh <- err
+	}
+}
+
+// finishDownload 等待下载完成并清理资源
+func (d *Downloader) finishDownload(wg *sync.WaitGroup, completedCh chan [2]int64, saveWg *sync.WaitGroup,
+	errCh chan error, stopCh, doneCh, reportStopCh chan struct{}, progress *fileutil.ProgressInfo, filename string) error {
+
+	// 等待所有下载协程完成
 	wg.Wait()
 	close(completedCh)
+
+	// 等待进度保存完成
 	saveWg.Wait()
+
+	// 关闭进度显示和错误通道
 	close(errCh)
 	close(stopCh)
 	<-doneCh

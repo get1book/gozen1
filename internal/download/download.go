@@ -16,29 +16,41 @@ import (
 	"time"
 )
 
-// RateLimitedReader 限速读取器，使用令牌桶算法
+// RateLimitedReader 限速读取器，使用固定窗口算法（无锁实现）
+// 注意：此结构体设计为单 goroutine 使用（io.CopyBuffer 顺序调用），无需 Mutex
 type RateLimitedReader struct {
-	ctx       context.Context
-	reader    io.Reader
-	rateBytes int64 // 每秒允许的字节数
-	lastRead  time.Time
-	allowed   int64 // 当前时间窗口内已读取的字节数
-	window    time.Duration
-	mu        sync.Mutex
+	ctx         context.Context
+	reader      io.Reader
+	rateBytes   int64        // 每秒允许的字节数
+	window      int64        // 时间窗口大小（纳秒）
+	windowBytes int64        // 每个窗口的字节配额
+	used        atomic.Int64 // 当前窗口已使用的字节数（原子操作）
+	windowEnd   time.Time    // 当前窗口结束时间
 }
 
 // NewRateLimitedReader 创建限速读取器，rateBytes 为每秒字节数，0表示不限速
+// 返回一个限速读取器实例
 func NewRateLimitedReader(ctx context.Context, r io.Reader, rateBytes int64) io.Reader {
 	if rateBytes <= 0 {
 		return r
 	}
-	return &RateLimitedReader{
-		ctx:       ctx,
-		reader:    r,
-		rateBytes: rateBytes,
-		lastRead:  time.Now(),
-		window:    50 * time.Millisecond,
+	now := time.Now()
+	// 使用 50ms 窗口
+	windowNs := int64(50 * time.Millisecond)
+	windowBytes := rateBytes * windowNs / int64(time.Second)
+	if windowBytes < 1 {
+		windowBytes = 1
 	}
+	rl := &RateLimitedReader{
+		ctx:         ctx,
+		reader:      r,
+		rateBytes:   rateBytes,
+		window:      windowNs,
+		windowBytes: windowBytes,
+		windowEnd:   now.Add(time.Duration(windowNs)),
+	}
+	rl.used.Store(0)
+	return rl
 }
 
 func (rl *RateLimitedReader) Read(p []byte) (n int, err error) {
@@ -48,54 +60,66 @@ func (rl *RateLimitedReader) Read(p []byte) (n int, err error) {
 	default:
 	}
 
-	rl.mu.Lock()
 	now := time.Now()
-	elapsed := now.Sub(rl.lastRead)
 
-	if elapsed >= rl.window {
-		rl.allowed = 0
-		rl.lastRead = now
-		elapsed = 0
+	// 检查是否需要重置窗口
+	if now.After(rl.windowEnd) {
+		rl.used.Store(0)
+		rl.windowEnd = now.Add(time.Duration(rl.window))
 	}
 
-	windowLimit := rl.rateBytes * int64(rl.window) / int64(time.Second)
-	if windowLimit < 1 {
-		windowLimit = 1
-	}
-
-	remaining := windowLimit - rl.allowed
+	// 计算剩余配额
+	remaining := rl.windowBytes - rl.used.Load()
 	if remaining <= 0 {
-		sleepTime := rl.window - elapsed
+		// 等待下一个窗口
+		sleepTime := rl.windowEnd.Sub(now)
 		if sleepTime > 0 {
-			rl.mu.Unlock()
 			select {
 			case <-rl.ctx.Done():
 				return 0, rl.ctx.Err()
 			case <-time.After(sleepTime):
 			}
-			rl.mu.Lock()
-			rl.allowed = 0
-			rl.lastRead = time.Now()
-			remaining = windowLimit
 		}
+		// 重置窗口
+		rl.used.Store(0)
+		rl.windowEnd = time.Now().Add(time.Duration(rl.window))
+		remaining = rl.windowBytes
 	}
 
+	// 限制读取大小
 	if int64(len(p)) > remaining {
 		p = p[:remaining]
 	}
-	rl.mu.Unlock()
 
+	// 执行读取
 	n, err = rl.reader.Read(p)
+
+	// 更新已使用配额
 	if n > 0 {
-		rl.mu.Lock()
-		rl.allowed += int64(n)
-		rl.mu.Unlock()
+		rl.used.Add(int64(n))
 	}
+
 	return n, err
 }
 
 // DownloadedBytes 全局原子计数器，用于跟踪已下载的字节数
-var DownloadedBytes int64
+// 注意：多文件同时下载时，此计数器会累积所有文件的下载量
+// 如果需要单独跟踪每个文件的进度，请使用 Downloader 结构体的统计信息
+var DownloadedBytes atomic.Int64
+
+// 并发安全的随机数生成器
+var (
+	rngMu sync.Mutex
+	rng   = rand.New(rand.NewSource(time.Now().UnixNano()))
+)
+
+// jitterDuration 生成带抖动的等待时间，并发安全
+func jitterDuration(base time.Duration) time.Duration {
+	rngMu.Lock()
+	jitter := time.Duration(rng.Int63n(int64(base / 2)))
+	rngMu.Unlock()
+	return base/2 + jitter
+}
 
 // bufferPool 复用下载缓冲区
 var bufferPool = sync.Pool{
@@ -106,16 +130,23 @@ var bufferPool = sync.Pool{
 
 func getBuffer(size int) []byte {
 	buf := bufferPool.Get().([]byte)
-	if len(buf) < size {
+	if cap(buf) < size {
+		// 容量不足，放回并创建新的
+		bufferPool.Put(buf)
 		return make([]byte, size)
 	}
 	return buf[:size]
 }
 
 func putBuffer(buf []byte) {
-	bufferPool.Put(buf)
+	// 限制最大缓冲区为 2MB，避免过大
+	if cap(buf) <= 2*1024*1024 {
+		bufferPool.Put(buf[:cap(buf)]) // 恢复完整容量
+	}
 }
 
+// progressWriter 包装文件写入器，提供进度回调
+// 用于跟踪单个分块的下载进度并触发回调通知
 type progressWriter struct {
 	file            *os.File
 	start           int64
@@ -124,6 +155,9 @@ type progressWriter struct {
 	onProgress      func(written int64) // 定期报告进度回调
 	lastReported    int64               // 上次报告的字节数
 	reportThreshold int64               // 报告阈值（每写入多少字节报告一次）
+	// Per-task 本地计数器，减少全局原子操作竞争
+	localBytes     int64 // 本地已写字节数（未同步到全局）
+	flushThreshold int64 // 刷新阈值（达到此值时同步到全局）
 }
 
 // writerPool 复用 progressWriter 对象
@@ -141,12 +175,6 @@ func putWriter(w *progressWriter) {
 	writerPool.Put(w)
 }
 
-func getBufReader(r io.Reader, size int) *bufio.Reader {
-	return bufio.NewReaderSize(r, size)
-}
-
-func putBufReader(_ *bufio.Reader) {}
-
 func (pw *progressWriter) Reset(file *os.File, start int64, alreadyWritten int64) {
 	pw.file = file
 	pw.start = start
@@ -155,6 +183,9 @@ func (pw *progressWriter) Reset(file *os.File, start int64, alreadyWritten int64
 	pw.onProgress = nil
 	pw.lastReported = 0
 	pw.reportThreshold = 1024 * 1024 // 默认每1MB报告一次
+	// 初始化本地计数器（每 512KB 同步到全局一次）
+	pw.localBytes = 0
+	pw.flushThreshold = 512 * 1024 // 512KB 刷新阈值
 }
 
 func (pw *progressWriter) Write(p []byte) (n int, err error) {
@@ -162,8 +193,15 @@ func (pw *progressWriter) Write(p []byte) (n int, err error) {
 	n, err = pw.file.WriteAt(p, writePos)
 	if n > 0 {
 		pw.accumulated += int64(n)
-		// 只累加新下载的字节到全局计数器
-		atomic.AddInt64(&DownloadedBytes, int64(n))
+		// 使用本地计数器，减少全局原子操作
+		pw.localBytes += int64(n)
+
+		// 当本地计数器达到阈值时，批量同步到全局
+		if pw.localBytes >= pw.flushThreshold {
+			DownloadedBytes.Add(pw.localBytes)
+			pw.localBytes = 0
+		}
+
 		// 定期报告进度（只报告本次会话新写入的字节数）
 		if pw.onProgress != nil && pw.reportThreshold > 0 {
 			if pw.accumulated-pw.lastReported >= pw.reportThreshold {
@@ -177,18 +215,29 @@ func (pw *progressWriter) Write(p []byte) (n int, err error) {
 
 // ShowProgress 显示下载进度条
 func ShowProgress(total int64, stopCh chan struct{}, done chan struct{}) {
+	defer func() {
+		if r := recover(); r != nil {
+			fmt.Printf("\n进度显示异常: %v\n", r)
+		}
+		close(done)
+	}()
+
+	if total <= 0 {
+		fmt.Println("进度: 总大小为0或负数，无法显示进度")
+		return
+	}
+
 	ticker := time.NewTicker(500 * time.Millisecond)
 	defer ticker.Stop()
 
 	startTime := time.Now()
-	var once sync.Once
 	// 记录开始时的已下载字节数（用于断点续传时准确计算速度）
-	initialDownloaded := atomic.LoadInt64(&DownloadedBytes)
+	initialDownloaded := DownloadedBytes.Load()
 
 	for {
 		select {
 		case <-ticker.C:
-			downloaded := atomic.LoadInt64(&DownloadedBytes)
+			downloaded := DownloadedBytes.Load()
 			percent := float64(downloaded) / float64(total) * 100
 			if percent > 100 {
 				percent = 100
@@ -236,9 +285,6 @@ func ShowProgress(total int64, stopCh chan struct{}, done chan struct{}) {
 				GetProgressBar(percent), percent, displayDownloaded/1024/1024, total/1024/1024, speedStr, etaStr)
 
 		case <-stopCh:
-			once.Do(func() {
-				close(done)
-			})
 			return
 		}
 	}
@@ -286,8 +332,7 @@ func DownloadChunkWithHash(ctx context.Context, client *http.Client, url string,
 
 		if attempt > 0 {
 			backoff := time.Duration(1<<(attempt-1)) * time.Second
-			jitter := time.Duration(rand.Int63n(int64(backoff / 2)))
-			waitTime := backoff + jitter - (backoff / 4)
+			waitTime := jitterDuration(backoff)
 			fmt.Printf("分块 %d-%d 重试 %d/%d（从 %d 继续），等待 %v...\n", start, end, attempt, maxRetries-1, actualStart, waitTime)
 			select {
 			case <-ctx.Done():
@@ -367,6 +412,13 @@ func tryDownloadChunkWithProgress(ctx context.Context, client *http.Client, url 
 		dest = io.MultiWriter(writer, hashWriter)
 	}
 	_, err = io.CopyBuffer(dest, bufReader, copyBuf)
+
+	// 刷新剩余的本地计数器到全局
+	if writer.localBytes > 0 {
+		DownloadedBytes.Add(writer.localBytes)
+		writer.localBytes = 0
+	}
+
 	if err == nil && writer.accumulated < expectedLength {
 		err = fmt.Errorf("服务器返回数据不足: 期望 %d 字节，实际 %d 字节", expectedLength, writer.accumulated)
 	}

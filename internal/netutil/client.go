@@ -9,15 +9,24 @@ import (
 	"syscall"
 	"time"
 
+	"gozen/internal/constants"
 	"gozen/internal/platform"
 )
 
+// dnsEntry 包含 DNS 解析结果和过期时间
+type dnsEntry struct {
+	ips       []net.IPAddr
+	expiresAt time.Time
+}
+
 var dnsCache = &struct {
 	mu   sync.RWMutex
-	data map[string][]net.IPAddr
+	data map[string]dnsEntry
 }{
-	data: make(map[string][]net.IPAddr),
+	data: make(map[string]dnsEntry),
 }
+
+const dnsTTL = constants.DNSCacheTTL // DNS 缓存有效期
 
 func resolveWithCache(ctx context.Context, network, address string) ([]net.IPAddr, error) {
 	host, _, err := net.SplitHostPort(address)
@@ -26,25 +35,35 @@ func resolveWithCache(ctx context.Context, network, address string) ([]net.IPAdd
 	}
 
 	dnsCache.mu.RLock()
-	ips, ok := dnsCache.data[host]
+	entry, ok := dnsCache.data[host]
 	dnsCache.mu.RUnlock()
 
-	if ok {
-		return ips, nil
+	// 检查缓存是否存在且未过期
+	if ok && time.Now().Before(entry.expiresAt) {
+		return entry.ips, nil
 	}
 
+	// 缓存过期或不存在，进行 DNS 查询
 	dnsCache.mu.Lock()
 	defer dnsCache.mu.Unlock()
 
-	if ips, ok := dnsCache.data[host]; ok {
-		return ips, nil
+	// 双重检查（可能在等待锁期间其他 goroutine 已更新）
+	entry, ok = dnsCache.data[host]
+	if ok && time.Now().Before(entry.expiresAt) {
+		return entry.ips, nil
 	}
 
-	ips, err = net.DefaultResolver.LookupIPAddr(ctx, host)
+	ips, err := net.DefaultResolver.LookupIPAddr(ctx, host)
 	if err != nil {
 		return nil, err
 	}
-	dnsCache.data[host] = ips
+
+	// 缓存结果并设置过期时间
+	dnsCache.data[host] = dnsEntry{
+		ips:       ips,
+		expiresAt: time.Now().Add(dnsTTL),
+	}
+
 	return ips, nil
 }
 
@@ -85,8 +104,8 @@ func dialContextWithDNSCache(ctx context.Context, network, address string) (net.
 	return nil, firstErr
 }
 
-// CreateHTTPClient 创建HTTP客户端，支持HTTP/3和TCP Fast Open
-func CreateHTTPClient(concurrency int, useHTTP3 bool) *http.Client {
+// CreateHTTPClient 创建HTTP客户端，支持TCP Fast Open
+func CreateHTTPClient(concurrency int) *http.Client {
 
 	// 根据并发数动态调整缓冲区大小
 	// 基础64KB，每增加4个并发增加64KB，最大256KB
@@ -150,8 +169,13 @@ func SelectBestURL(urls []string, client *http.Client) (string, int) {
 
 			resp, err := client.Do(req)
 			if err == nil && resp.StatusCode == http.StatusOK {
+				duration := time.Since(start)
 				resp.Body.Close()
-				results <- result{idx: idx, duration: time.Since(start)}
+				select {
+				case results <- result{idx: idx, duration: duration}:
+				case <-ctx.Done():
+					// context 已取消，不发送结果
+				}
 			}
 		}(i, u)
 	}
@@ -185,6 +209,10 @@ func SelectBestURL(urls []string, client *http.Client) (string, int) {
 			bestDuration = r.duration
 			bestIdx = r.idx
 		}
+	}
+
+	if !found {
+		return "", -1
 	}
 
 	return urls[bestIdx], bestIdx

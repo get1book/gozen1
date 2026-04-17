@@ -243,16 +243,21 @@ func (t *TUI) renderItem(idx int, item *DownloadItem) string {
 	statusStyle := lipgloss.NewStyle().Foreground(statusColor)
 	statusText := statusStyle.Render(fmt.Sprintf("%s %s", statusIcon, infoLine))
 
-	var result string
-	result += fmt.Sprintf("%d. %s\n", idx+1, name)
+	// 使用 strings.Builder 提高字符串拼接效率
+	var b strings.Builder
+	b.Grow(256) // 预分配容量
+	fmt.Fprintf(&b, "%d. %s\n", idx+1, name)
 
 	if item.Status == StatusDownloading && item.Total > 0 {
-		result += "   " + t.progress.ViewAs(item.Progress) + "\n"
+		b.WriteString("   ")
+		b.WriteString(t.progress.ViewAs(item.Progress))
+		b.WriteByte('\n')
 	}
 
-	result += "   " + statusText
+	b.WriteString("   ")
+	b.WriteString(statusText)
 
-	return result
+	return b.String()
 }
 
 // tickMsg 定时器消息
@@ -266,15 +271,15 @@ func tickCmd() tea.Cmd {
 
 func formatSpeed(bytesPerSec float64) string {
 	if bytesPerSec > 1024*1024*1024 {
-		return fmt.Sprintf("%.1f GB", bytesPerSec/1024/1024/1024)
+		return fmt.Sprintf("%.1f GB/s", bytesPerSec/1024/1024/1024)
 	}
 	if bytesPerSec > 1024*1024 {
-		return fmt.Sprintf("%.1f MB", bytesPerSec/1024/1024)
+		return fmt.Sprintf("%.1f MB/s", bytesPerSec/1024/1024)
 	}
 	if bytesPerSec > 1024 {
-		return fmt.Sprintf("%.1f KB", bytesPerSec/1024)
+		return fmt.Sprintf("%.1f KB/s", bytesPerSec/1024)
 	}
-	return fmt.Sprintf("%.0f B", bytesPerSec)
+	return fmt.Sprintf("%.0f B/s", bytesPerSec)
 }
 
 func formatBytes(b int64) string {

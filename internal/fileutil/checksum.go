@@ -1,4 +1,3 @@
-// Package fileutil 提供文件相关的工具函数
 package fileutil
 
 import (
@@ -10,58 +9,103 @@ import (
 	"io"
 	"os"
 	"strings"
+
+	"gozen/internal/constants"
 )
+
+// formatBytes 格式化字节数为人类可读字符串
+func formatBytes(bytes int64) string {
+	const (
+		KB = 1024
+		MB = 1024 * KB
+		GB = 1024 * MB
+	)
+
+	switch {
+	case bytes >= GB:
+		return fmt.Sprintf("%.2f GB", float64(bytes)/GB)
+	case bytes >= MB:
+		return fmt.Sprintf("%.2f MB", float64(bytes)/MB)
+	case bytes >= KB:
+		return fmt.Sprintf("%.2f KB", float64(bytes)/KB)
+	default:
+		return fmt.Sprintf("%d B", bytes)
+	}
+}
 
 // computeHash 计算文件哈希（通用函数）
 func computeHash(file *os.File, h hash.Hash) (string, error) {
-	if _, err := io.Copy(h, file); err != nil {
-		return "", err
+	// 获取文件大小用于显示进度
+	var totalSize int64
+	if fileInfo, err := file.Stat(); err == nil {
+		totalSize = fileInfo.Size()
 	}
+
+	// 对于大文件 (>100MB)，显示进度
+	showProgress := totalSize > 100*1024*1024
+
+	buf := make([]byte, constants.ChecksumBufferSize)
+	var processed int64
+	lastPercent := -1
+
+	for {
+		n, err := file.Read(buf)
+		if n > 0 {
+			h.Write(buf[:n])
+			processed += int64(n)
+
+			if showProgress && totalSize > 0 {
+				percent := int(processed * 100 / totalSize)
+				if percent != lastPercent && percent%10 == 0 {
+					fmt.Printf("\r校验进度: %d%%", percent)
+					lastPercent = percent
+				}
+			}
+		}
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			return "", err
+		}
+	}
+
+	if showProgress {
+		fmt.Println("\r校验完成: 100%")
+	}
+
 	return hex.EncodeToString(h.Sum(nil)), nil
 }
 
-// VerifyChecksum 验证文件校验和
-func VerifyChecksum(filename string, expectedChecksum string) bool {
+// VerifyChecksum 验证文件校验和，返回 error 以便调用方统一处理
+func VerifyChecksum(filename string, expectedChecksum string) error {
 	if expectedChecksum == "" {
-		return true
+		return nil
 	}
 
 	file, err := os.Open(filename)
 	if err != nil {
-		fmt.Printf("无法打开文件进行校验: %v\n", err)
-		return false
+		return fmt.Errorf("无法打开文件进行校验: %w", err)
 	}
 	defer file.Close()
 
-	// 判断校验和类型（MD5: 32字符, SHA256: 64字符）
-	var computed string
-	switch len(expectedChecksum) {
-	case 32: // MD5
-		hash := md5.New()
-		result, err := computeHash(file, hash)
-		if err != nil {
-			fmt.Printf("计算MD5失败: %v\n", err)
-			return false
-		}
-		computed = result
-	case 64: // SHA256
-		hash := sha256.New()
-		result, err := computeHash(file, hash)
-		if err != nil {
-			fmt.Printf("计算SHA256失败: %v\n", err)
-			return false
-		}
-		computed = result
-	default:
-		fmt.Printf("不支持的校验和长度: %d (需要32位MD5或64位SHA256)\n", len(expectedChecksum))
-		return false
+	// 根据校验和长度选择算法
+	var h hash.Hash
+	if len(expectedChecksum) == 32 {
+		h = md5.New()
+	} else if len(expectedChecksum) == 64 {
+		h = sha256.New()
+	} else {
+		return fmt.Errorf("不支持的校验和格式: 长度 %d", len(expectedChecksum))
 	}
 
-	if computed != strings.ToLower(expectedChecksum) {
-		fmt.Printf("校验和验证失败!\n期望: %s\n计算: %s\n", expectedChecksum, computed)
-		return false
+	actual, err := computeHash(file, h)
+	if err != nil {
+		return fmt.Errorf("计算校验和失败: %w", err)
 	}
 
-	fmt.Printf("校验和验证通过: %s\n", computed)
-	return true
+	if actual != strings.ToLower(expectedChecksum) {
+		return fmt.Errorf("校验和不匹配: 期望 %s, 实际 %s", expectedChecksum, actual)
+	}
+	return nil
 }

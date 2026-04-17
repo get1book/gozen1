@@ -48,7 +48,9 @@ func ParseMirrorURLs(primaryURL string, mirrors string) []string {
 				mirrorParsed.Path += "/"
 			}
 			// 检查路径是否已经包含主URL的路径部分
-			if strings.Contains(mirrorParsed.Path, primary.Path) {
+			// 使用 HasSuffix 而非 Contains 避免误判（如 /mirror/file.tar.gz/other）
+			if strings.HasSuffix(mirrorParsed.Path, primary.Path) || 
+			   strings.HasSuffix(mirrorParsed.Path, primary.Path+"/") {
 				result = append(result, mirror)
 			} else {
 				mirrorParsed.Path = path.Join(mirrorParsed.Path, pathPart)

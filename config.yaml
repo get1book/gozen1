@@ -11,8 +11,9 @@ checksum: ""
 
 # 备用镜像 URL 列表
 mirrors:
+  - "https://ubuntu.liushen1.dpdns.org/gh/"
 #  - "https://mirror1.example.com/file.zip"
-#  - "https://mirror2.example.com/file.zip"
+  # - "https://ubuntu.liushen1.dpdns.org/gh/"
 
 # 输出目录
 output_dir: "."

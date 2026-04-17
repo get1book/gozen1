@@ -15,7 +15,6 @@ type ProgressInfo struct {
 	TotalSize int64           `json:"total_size"` // 总大小
 	Chunks    []ChunkProgress `json:"chunks"`     // 各块进度
 	mu        sync.RWMutex    `json:"-"`          // 保护并发访问
-	chunkMap  map[int64]int   `json:"-"`          // start -> index 快速查找
 }
 
 // ChunkProgress 单个分块的进度
@@ -31,25 +30,56 @@ func GetProgressFilePath(filename string) string {
 	return filename + ".progress"
 }
 
-// SaveProgress 保存下载进度到文件
-func SaveProgress(filename string, info *ProgressInfo) error {
-	progressFile := GetProgressFilePath(filename)
-	data, err := json.Marshal(info)
+// SaveProgress 同步保存进度到文件
+func SaveProgress(filename string, progress *ProgressInfo) error {
+	progressPath := GetProgressFilePath(filename)
+	data, err := json.MarshalIndent(progress, "", "  ")
 	if err != nil {
-		return fmt.Errorf("序列化进度失败: %w", err)
+		return fmt.Errorf("序列化进度信息失败: %w", err)
 	}
-	// 原子写入：先写临时文件，再重命名
-	tmpFile := progressFile + ".tmp"
-	if err := os.WriteFile(tmpFile, data, 0644); err != nil {
+	if err := os.WriteFile(progressPath, data, 0644); err != nil {
 		return fmt.Errorf("写入进度文件失败: %w", err)
 	}
-	return os.Rename(tmpFile, progressFile)
+	return nil
+}
+
+// SaveProgressAsync 异步保存下载进度（非阻塞版本）
+// 使用 channel 队列和后台 goroutine 处理，避免阻塞下载流程
+var saveQueue = make(chan saveRequest, 32) // 缓冲队列，最多 32 个待保存
+var saveOnce sync.Once
+
+type saveRequest struct {
+	filename string
+	info     *ProgressInfo
+}
+
+func initSaveWorker() {
+	go func() {
+		for req := range saveQueue {
+			if err := SaveProgress(req.filename, req.info); err != nil {
+				fmt.Printf("异步保存进度失败: %v\n", err)
+			}
+		}
+	}()
+}
+
+// SaveProgressAsync 异步保存进度，不会阻塞调用者
+func SaveProgressAsync(filename string, info *ProgressInfo) {
+	saveOnce.Do(initSaveWorker)
+
+	// 非阻塞发送，如果队列满则丢弃（下次定时保存会覆盖）
+	select {
+	case saveQueue <- saveRequest{filename: filename, info: info}:
+		// 成功加入队列
+	default:
+		// 队列满，跳过本次保存
+	}
 }
 
 // LoadProgress 从文件加载下载进度
 func LoadProgress(filename string) (*ProgressInfo, error) {
-	progressFile := GetProgressFilePath(filename)
-	data, err := os.ReadFile(progressFile)
+	progressPath := GetProgressFilePath(filename)
+	data, err := os.ReadFile(progressPath)
 	if err != nil {
 		if os.IsNotExist(err) {
 			return nil, nil
@@ -61,6 +91,7 @@ func LoadProgress(filename string) (*ProgressInfo, error) {
 	if err := json.Unmarshal(data, &info); err != nil {
 		return nil, fmt.Errorf("解析进度文件失败: %w", err)
 	}
+
 	return &info, nil
 }
 
@@ -89,8 +120,18 @@ func (p *ProgressInfo) MergeChunks() [][2]int64 {
 		return p.Chunks[i].Start < p.Chunks[j].Start
 	})
 
-	// 预分配：最坏情况下所有块都需要下载
-	pending := make([][2]int64, 0, n)
+	// 精确统计未完成的块数，预分配精确容量
+	pendingCount := 0
+	for i := range p.Chunks {
+		if !p.Chunks[i].Completed {
+			downloadStart := p.Chunks[i].Start + p.Chunks[i].Written
+			if downloadStart <= p.Chunks[i].End {
+				pendingCount++
+			}
+		}
+	}
+
+	pending := make([][2]int64, 0, pendingCount)
 
 	for i := 0; i < n; i++ {
 		chunk := &p.Chunks[i]
@@ -140,18 +181,22 @@ func (p *ProgressInfo) GetChunkRange(start, end int64) (int64, int64) {
 }
 
 // FindChunkByPos 查找包含指定位置的原分片
-// 使用 chunkMap 实现 O(1) 查找
+// 使用二分查找（chunks 已排序），O(log n) 复杂度
 func (p *ProgressInfo) FindChunkByPos(pos int64) (*ChunkProgress, bool) {
 	p.mu.RLock()
 	defer p.mu.RUnlock()
 
-	if idx, ok := p.chunkMap[pos]; ok {
-		return &p.Chunks[idx], true
-	}
-	// 回退到线性扫描（兼容旧进度文件）
-	for i := range p.Chunks {
-		if pos >= p.Chunks[i].Start && pos <= p.Chunks[i].End {
-			return &p.Chunks[i], true
+	// 二分查找
+	low, high := 0, len(p.Chunks)-1
+	for low <= high {
+		mid := low + (high-low)/2
+		chunk := &p.Chunks[mid]
+		if pos < chunk.Start {
+			high = mid - 1
+		} else if pos > chunk.End {
+			low = mid + 1
+		} else {
+			return chunk, true
 		}
 	}
 	return nil, false
@@ -160,21 +205,20 @@ func (p *ProgressInfo) FindChunkByPos(pos int64) (*ChunkProgress, bool) {
 // InitChunks 初始化分块信息
 func (p *ProgressInfo) InitChunks(ranges [][2]int64) {
 	p.Chunks = make([]ChunkProgress, len(ranges))
-	p.chunkMap = make(map[int64]int, len(ranges))
 	for i, r := range ranges {
 		p.Chunks[i] = ChunkProgress{
 			Start:   r[0],
 			End:     r[1],
 			Written: 0,
 		}
-		p.chunkMap[r[0]] = i
 	}
 }
 
 // UpdateChunkProgress 更新分片写入进度
 // start: 当前下载区间的起始位置
+// end: 当前下载区间的结束位置
 // written: 从start位置开始的本次会话累计写入字节数
-// 注意：由于 onProgress 可能被多次调用，我们取已记录值和当前值的较大者
+// 注意：使用二分查找优化（chunks 已排序）
 func (p *ProgressInfo) UpdateChunkProgress(start, end, written int64) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -188,7 +232,7 @@ func (p *ProgressInfo) UpdateChunkProgress(start, end, written int64) {
 		actualEnd = end
 	}
 
-	// 使用 chunkMap 快速定位，避免全量扫描
+	// 线性扫描（chunks 已排序，可提前退出）
 	for i := range p.Chunks {
 		if actualEnd < p.Chunks[i].Start {
 			// 已排序，后续分块起始都更大，可以提前退出

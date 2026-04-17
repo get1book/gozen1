@@ -12,7 +12,6 @@ import (
 // Config 应用配置结构
 type Config struct {
 	Concurrency          int      `yaml:"concurrency"`
-	UseHTTP3             bool     `yaml:"use_http3"`
 	Checksum             string   `yaml:"checksum"`
 	Mirrors              []string `yaml:"mirrors"`
 	OutputDir            string   `yaml:"output_dir"`
@@ -28,15 +27,14 @@ type Config struct {
 func DefaultConfig() *Config {
 	return &Config{
 		Concurrency:          8,
-		UseHTTP3:             false,
 		Mirrors:              []string{},
 		OutputDir:            ".",
 		UserAgent:            "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
 		ConnectTimeout:       30,
 		RetryAttempts:        3,
-		BufferSize:           1024 * 1024, // 默认 1MB
-		ProgressSaveInterval: 1000,        // 默认 1000ms
-		RateLimit:            "",          // 默认不限速
+		BufferSize:           1048576, // 1MB
+		ProgressSaveInterval: 1000,    // 1秒
+		RateLimit:            "",      // 默认不限速
 	}
 }
 
@@ -89,28 +87,23 @@ func ParseRateLimit(s string) int64 {
 
 // Load 从文件加载配置，如果不存在则返回默认配置
 func Load(path string) (*Config, error) {
-	cfg := DefaultConfig()
-
 	// 如果未指定路径，尝试使用默认路径
 	if path == "" {
 		path = "./config.yaml"
 		if _, err := os.Stat(path); os.IsNotExist(err) {
-			// 默认配置文件不存在，返回默认配置
-			return cfg, nil
+			return DefaultConfig(), nil
 		}
 	}
 
 	data, err := os.ReadFile(path)
 	if err != nil {
-		if os.IsNotExist(err) {
-			return cfg, nil
-		}
 		return nil, fmt.Errorf("读取配置文件失败: %w", err)
 	}
 
-	if err := yaml.Unmarshal(data, cfg); err != nil {
+	var cfg Config
+	if err := yaml.Unmarshal(data, &cfg); err != nil {
 		return nil, fmt.Errorf("解析配置文件失败: %w", err)
 	}
 
-	return cfg, nil
+	return &cfg, nil
 }
