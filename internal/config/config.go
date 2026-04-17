@@ -11,30 +11,36 @@ import (
 
 // Config 应用配置结构
 type Config struct {
-	Concurrency          int      `yaml:"concurrency"`
-	Checksum             string   `yaml:"checksum"`
-	Mirrors              []string `yaml:"mirrors"`
-	OutputDir            string   `yaml:"output_dir"`
-	UserAgent            string   `yaml:"user_agent"`
-	ConnectTimeout       int      `yaml:"connect_timeout"`
-	RetryAttempts        int      `yaml:"retry_attempts"`
-	BufferSize           int      `yaml:"buffer_size"`            // 下载缓冲区大小（字节）
-	ProgressSaveInterval int      `yaml:"progress_save_interval"` // 进度保存间隔（毫秒）
-	RateLimit            string   `yaml:"rate_limit"`             // 下载限速，如 "10M" "500K" "1G"（0或空表示不限速）
+	Concurrency            int      `yaml:"concurrency"`
+	Checksum               string   `yaml:"checksum"`
+	Mirrors                []string `yaml:"mirrors"`
+	OutputDir              string   `yaml:"output_dir"`
+	UserAgent              string   `yaml:"user_agent"`
+	ConnectTimeout         int      `yaml:"connect_timeout"`
+	RetryAttempts          int      `yaml:"retry_attempts"`
+	BufferSize             int      `yaml:"buffer_size"`              // 下载缓冲区大小（字节）
+	ProgressSaveInterval   int      `yaml:"progress_save_interval"`   // 进度保存间隔（毫秒）
+	RateLimit              string   `yaml:"rate_limit"`         // 下载限速，如 "10M" "500K" "1G"（0或空表示不限速）
+	MaxRetries            int      `yaml:"max_retries"`       // 最大重试次数（默认3）
+	ProgressDisplayInterval int    `yaml:"progress_display_interval"` // 进度显示间隔（毫秒）
+	CleanupProgress        bool     `yaml:"cleanup_progress"`   // 下载完成后删除进度文件
 }
 
 // DefaultConfig 返回默认配置
 func DefaultConfig() *Config {
 	return &Config{
-		Concurrency:          8,
-		Mirrors:              []string{},
-		OutputDir:            ".",
-		UserAgent:            "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
-		ConnectTimeout:       30,
-		RetryAttempts:        3,
-		BufferSize:           1048576, // 1MB
-		ProgressSaveInterval: 1000,    // 1秒
-		RateLimit:            "",      // 默认不限速
+		Concurrency:              8,
+		Mirrors:                []string{},
+		OutputDir:              ".",
+		UserAgent:              "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+		ConnectTimeout:         30,
+		RetryAttempts:          3,
+		BufferSize:           1048576,
+		ProgressSaveInterval: 1000,
+		RateLimit:            "",
+		MaxRetries:            3,
+		ProgressDisplayInterval: 500,
+		CleanupProgress:      true,
 	}
 }
 

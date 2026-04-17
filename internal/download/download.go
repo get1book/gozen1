@@ -290,19 +290,28 @@ func ShowProgress(total int64, stopCh chan struct{}, done chan struct{}) {
 	}
 }
 
+// progressBarPool 复用 strings.Builder
+var progressBarPool = sync.Pool{
+	New: func() interface{} {
+		return &strings.Builder{}
+	},
+}
+
 // GetProgressBar 生成一个简单的文本进度条
 func GetProgressBar(percent float64) string {
 	const width = 20
 	filled := int(percent / 100 * float64(width))
-	var b strings.Builder
-	b.Grow(width * 3) // 预分配容量（UTF-8字符可能占多字节）
+	sb := progressBarPool.Get().(*strings.Builder)
+	sb.Reset()
+	defer progressBarPool.Put(sb)
+
 	for i := 0; i < filled; i++ {
-		b.WriteString("█")
+		sb.WriteString("█")
 	}
 	for i := filled; i < width; i++ {
-		b.WriteString("░")
+		sb.WriteString("░")
 	}
-	return b.String()
+	return sb.String()
 }
 
 // DownloadChunkWithCallback 下载文件的一个分块，支持断点续传和进度报告
