@@ -113,6 +113,12 @@ func (d *Downloader) DownloadWithFailover(ctx context.Context, candidateURLs []s
 		// 测速选择最快的可用URL
 		targetURL, bestIdx := netutil.SelectBestURL(availableURLs, d.client)
 
+		// 检查是否找到有效的URL
+		if bestIdx < 0 || targetURL == "" {
+			fmt.Printf("没有可用的下载源\n")
+			return fmt.Errorf("没有可用的下载源")
+		}
+
 		if bestIdx != 0 {
 			fmt.Printf("切换到更快的镜像: %s\n", targetURL)
 		}
@@ -166,8 +172,12 @@ func (d *Downloader) tryDownloadFromURL(ctx context.Context, urlStr, filename st
 			break
 		}
 	}
+
+	// 如果元数据获取失败，使用默认值继续下载
 	if err != nil {
-		return fmt.Errorf("获取文件信息失败: %w", err)
+		fmt.Printf("警告: 无法获取文件元数据，将使用默认设置（单线程下载）: %v\n", err)
+		totalSize = -1        // 未知大小
+		supportsRange = false // 不支持断点续传
 	}
 
 	// 如果不支持断点续传，降级为单线程
@@ -193,8 +203,11 @@ func (d *Downloader) tryDownloadFromURL(ctx context.Context, urlStr, filename st
 	}
 	defer file.Close()
 
-	if err := fileutil.Preallocate(file, totalSize); err != nil {
-		return fmt.Errorf("预分配文件空间失败: %w", err)
+	// 只有在知道文件大小时才预分配空间
+	if totalSize > 0 {
+		if err := fileutil.Preallocate(file, totalSize); err != nil {
+			return fmt.Errorf("预分配文件空间失败: %w", err)
+		}
 	}
 
 	// 3. 执行下载

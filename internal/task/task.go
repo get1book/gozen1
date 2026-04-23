@@ -38,17 +38,76 @@ const (
 	StatusCanceled
 )
 
+// extractFilenameFromURL 从URL中提取文件名，优先从查询参数中提取
+func extractFilenameFromURL(urlStr string) string {
+	// 首先尝试从查询参数中提取 filename
+	if idx := strings.Index(urlStr, "?"); idx != -1 {
+		queryPart := urlStr[idx+1:]
+		params := strings.Split(queryPart, "&")
+		for _, param := range params {
+			if strings.HasPrefix(param, "filename=") {
+				filename := strings.TrimPrefix(param, "filename=")
+				// URL decode the filename
+				filename = strings.ReplaceAll(filename, "%20", " ")
+				filename = strings.ReplaceAll(filename, "%2B", "+")
+				filename = strings.ReplaceAll(filename, "%3D", "=")
+				filename = strings.ReplaceAll(filename, "%3F", "?")
+				if filename != "" {
+					return filename
+				}
+			}
+		}
+	}
+
+	// 如果查询参数中没有 filename，从路径中提取
+	parts := strings.Split(urlStr, "/")
+	filename := parts[len(parts)-1]
+
+	// 移除查询参数
+	if idx := strings.Index(filename, "?"); idx != -1 {
+		filename = filename[:idx]
+	}
+
+	if filename == "" {
+		filename = "downloaded_file"
+	}
+
+	return filename
+}
+
+// sanitizeFilename 清理文件名，移除无效字符并限制长度
+func sanitizeFilename(filename string) string {
+	// 移除路径分隔符和无效字符
+	filename = strings.ReplaceAll(filename, "/", "_")
+	filename = strings.ReplaceAll(filename, "\\", "_")
+	filename = strings.ReplaceAll(filename, ":", "_")
+	filename = strings.ReplaceAll(filename, "*", "_")
+	filename = strings.ReplaceAll(filename, "?", "_")
+	filename = strings.ReplaceAll(filename, "\"", "_")
+	filename = strings.ReplaceAll(filename, "<", "_")
+	filename = strings.ReplaceAll(filename, ">", "_")
+	filename = strings.ReplaceAll(filename, "|", "_")
+
+	// 限制文件名长度（大多数文件系统限制为255字符）
+	maxLength := 200 // 保留一些余量
+	if len(filename) > maxLength {
+		// 保留扩展名
+		ext := filepath.Ext(filename)
+		base := filename[:maxLength-len(ext)]
+		filename = base + ext
+	}
+
+	return filename
+}
+
 // ResolveFilename 解析最终输出文件名
 func ResolveFilename(urlStr string, userOutput string, outputDir string, userSpecified bool) string {
 	filename := ""
 	if userSpecified && userOutput != "" {
 		filename = userOutput
 	} else {
-		parts := strings.Split(urlStr, "/")
-		filename = parts[len(parts)-1]
-		if filename == "" {
-			filename = "downloaded_file"
-		}
+		filename = extractFilenameFromURL(urlStr)
+		filename = sanitizeFilename(filename)
 		if outputDir != "." && outputDir != "" {
 			filename = filepath.Join(outputDir, filename)
 		}
@@ -124,7 +183,14 @@ func Download(ctx context.Context, urlStr, filename string, cfg *config.Config, 
 
 	mirrorURLs := netutil.ParseMirrorURLs(urlStr, strings.Join(cfg.Mirrors, ","))
 	candidateURLs := append([]string{urlStr}, mirrorURLs...)
-	return dl.DownloadWithFailover(ctx, candidateURLs, filename)
+
+	// Try download with failover, if it fails, try direct download
+	err := dl.DownloadWithFailover(ctx, candidateURLs, filename)
+	if err != nil {
+		fmt.Printf("镜像下载失败，尝试使用原始URL直接下载\n")
+		return dl.Download(ctx, urlStr, filename)
+	}
+	return err
 }
 
 // RunCLI 命令行模式下载单个文件

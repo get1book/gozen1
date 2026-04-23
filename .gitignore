@@ -33,6 +33,7 @@ Thumbs.db
 /.worktrees/
 worktrees/
 
+
 # Desktop build
 /release/
 /node_modules/
